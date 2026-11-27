@@ -61,6 +61,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         launcher_dir.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts" / "dol.cmd", launcher_dir / "dol.cmd")
         shutil.copy2(DOL, launcher_dir / "dol.py")
+        shutil.copy2(ROOT / "scripts" / "versioning.py", launcher_dir / "versioning.py")
         result = subprocess.run(
             ["cmd.exe", "/d", "/c", str(launcher_dir / "dol.cmd"), "--help"],
             cwd=self.workspace,
@@ -78,6 +79,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         launcher_dir.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts" / "dol.ps1", launcher_dir / "dol.ps1")
         shutil.copy2(DOL, launcher_dir / "dol.py")
+        shutil.copy2(ROOT / "scripts" / "versioning.py", launcher_dir / "versioning.py")
         result = subprocess.run(
             [
                 "powershell.exe",
@@ -101,7 +103,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
     def test_launchers_discover_python_on_path(self) -> None:
         launcher_dir = Path(self.temp.name) / "plugin root with spaces" / "scripts"
         launcher_dir.mkdir(parents=True)
-        for filename in ("dol.cmd", "dol.ps1", "dol.py"):
+        for filename in ("dol.cmd", "dol.ps1", "dol.py", "versioning.py"):
             source = DOL if filename == "dol.py" else ROOT / "scripts" / filename
             shutil.copy2(source, launcher_dir / filename)
 

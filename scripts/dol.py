@@ -2242,6 +2242,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dol", description="DocOps Logic Phase 1 CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    if (Path(_scripts_dir) / "versioning.py").is_file():
+        from versioning import add_parser as add_version_parser
+        add_version_parser(sub)
+
     p = sub.add_parser("init", help="initialize .docops for a topic")
     p.add_argument("topic")
     p.set_defaults(func=cmd_init)
@@ -2414,6 +2421,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

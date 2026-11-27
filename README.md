@@ -119,6 +119,39 @@ Codex hooks retain the Codex JSON response shape.
 
 ## Five-minute workflow
 
+### Shared version requests across conversations
+
+From the project root, request the next experiment version without choosing a
+number yourself:
+
+```bash
+python /path/to/plugin/scripts/dol.py version request \
+  --workstream mmcm --scope integer_divider_source \
+  --purpose "Derive divider fields and validate the vendor differential" \
+  --owner mmcm-thread --request-id mmcm-divider-001 \
+  --acceptance "Predicted data bits match the normal vendor control"
+python /path/to/plugin/scripts/dol.py version list --limit 10
+python /path/to/plugin/scripts/dol.py version history --version v1
+```
+
+Number selection, reservation, purpose, caller label, timestamp, stable request
+ID and journal entry commit in one locked atomic write. Retrying the same ID
+and intent returns the original version; changing intent under that ID fails.
+One workstream cannot allocate another scope while its current one is open.
+`start`, `note` and `finish` record subsequent work; finish preserves existing
+project receipt/completion checks. Read-only commands never create a registry.
+
+The offline-bundle `.docops/experiment_versions.json` and its repository adapter
+are reused automatically, including existing band policies and legacy locks.
+There is no second counter or migration. Other projects use
+`.docops/versions.json`; custom registries can specify `--registry` and
+`--adapter`. The ledger is embedded in the authoritative registry, not separately
+appended after allocation. Existing records are visible without invented
+historical timestamps or owners. Journal history covers actions through this
+CLI; external legacy actions remain visible as current registry state.
+
+Use [docops-version](skills/version/SKILL.md) for the allocation workflow.
+
 From the repository you want to manage, set the checkout or installed plugin
 path once, then invoke the Windows launcher:
 

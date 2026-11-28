@@ -130,6 +130,20 @@ def _fsync_parent(path: Path) -> None:
         os.close(fd)
 
 
+def _replace_atomic(src: Path, dst: Path) -> None:
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    for attempt in range(20):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+
+
 def write_bytes_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
@@ -139,7 +153,7 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp_path, path)
+        _replace_atomic(tmp_path, path)
         _fsync_parent(path)
     finally:
         if tmp_path.exists():
@@ -186,13 +200,17 @@ def docops_lock(lock_path: Path, timeout: float = 15.0):
         return
     resolved.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
+    contended_errors: tuple[type[OSError], ...] = (
+        (FileExistsError, PermissionError) if os.name == "nt" else (FileExistsError,)
+    )
+    open_mode = 0o666 if os.name == "nt" else 0o600
     while True:
         try:
-            fd = os.open(resolved, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(resolved, os.O_CREAT | os.O_EXCL | os.O_WRONLY, open_mode)
             break
-        except FileExistsError:
+        except contended_errors as exc:
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"docops lock timeout: {resolved}; existing owner was not removed")
+                raise RuntimeError(f"docops lock timeout: {resolved}; existing owner was not removed") from exc
             time.sleep(min(0.02, max(0.001, deadline - time.monotonic())))
     held.add(resolved)
     try:
@@ -203,10 +221,16 @@ def docops_lock(lock_path: Path, timeout: float = 15.0):
         yield
     finally:
         held.discard(resolved)
-        try:
-            resolved.unlink()
-        except FileNotFoundError:
-            pass
+        for attempt in range(6):
+            try:
+                resolved.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.003 * (attempt + 1))
 
 
 def _append_jsonl_unlocked(path: Path, obj: dict[str, Any]) -> None:

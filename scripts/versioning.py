@@ -86,13 +86,17 @@ def transaction_lock(path: Path, timeout: float = 15.0):
     """Compatible with the repository O_EXCL registry lock. Never steal it."""
     lock = path.with_suffix(path.suffix + ".lock")
     deadline = time.monotonic() + timeout
+    contended_errors: tuple[type[OSError], ...] = (
+        (FileExistsError, PermissionError) if os.name == "nt" else (FileExistsError,)
+    )
+    open_mode = 0o666 if os.name == "nt" else 0o600
     while True:
         try:
-            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, open_mode)
             break
-        except FileExistsError:
+        except contended_errors as exc:
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"registry lock timeout: {lock}; existing owner was not removed")
+                raise RuntimeError(f"registry lock timeout: {lock}; existing owner was not removed") from exc
             time.sleep(min(0.05, max(0.001, deadline - time.monotonic())))
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
@@ -101,10 +105,16 @@ def transaction_lock(path: Path, timeout: float = 15.0):
             os.fsync(stream.fileno())
         yield
     finally:
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
+        for attempt in range(6):
+            try:
+                lock.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.003 * (attempt + 1))
 
 
 def atomic_write(path: Path, document: Any) -> None:
@@ -118,7 +128,17 @@ def atomic_write(path: Path, document: Any) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if os.name == "nt":
+            for attempt in range(20):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+        else:
+            os.replace(temporary, path)
         if os.name == "posix":
             descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:

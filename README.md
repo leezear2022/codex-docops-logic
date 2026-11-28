@@ -118,12 +118,14 @@ Linux / macOS:
 
 ```bash
 DOCOPS_PLUGIN=/path/to/codex-docops-logic
-python "$DOCOPS_PLUGIN/scripts/dol.py" init rpc-7004
-python "$DOCOPS_PLUGIN/scripts/dol.py" brief --max-tokens 1500
-python "$DOCOPS_PLUGIN/scripts/dol.py" record --stage s01 --slug parser-fix --result pass --cmd "pytest -q"
-python "$DOCOPS_PLUGIN/scripts/dol.py" hf upd --sync-current
-python "$DOCOPS_PLUGIN/scripts/dol.py" lint
+"$DOCOPS_PLUGIN/scripts/dol" init rpc-7004
+"$DOCOPS_PLUGIN/scripts/dol" brief --max-tokens 1500
+"$DOCOPS_PLUGIN/scripts/dol" record --stage s01 --slug parser-fix --result pass --cmd "pytest -q"
+"$DOCOPS_PLUGIN/scripts/dol" hf upd --sync-current --note "parser verified"
+"$DOCOPS_PLUGIN/scripts/dol" lint
 ```
+
+All commands also accept `-C /path/to/repo` (or `--root /path/to/repo`) when invoked outside the target repository.
 
 ## Commands
 
@@ -148,10 +150,10 @@ python "$DOCOPS_PLUGIN/scripts/dol.py" lint
 | `compact --dry-run/--apply` | Archive preimages and compact oversized current projections |
 | `migrate --dry-run/--apply` | Archive legacy `cmd` noise and repair historical `ev.jsonl` anomalies |
 | `doc new` | Create one standalone plan or changelog |
-| `exchange ...` | Cross-agent delivery, audit, response, and closure protocol |
+| `exchange ...` | Cross-agent delivery, audit, `--attach` artifacts, response, and closure protocol |
 | `validate` | Validate state, schemas, and JSONL rows (including duplicate IDs & NUL checks) |
-| `lint` | Evaluate deterministic rules `R001`–`R012` |
-| `solve --stub` | Report repair suggestions |
+| `lint` | Evaluate deterministic rules `R001`–`R013` |
+| `solve --stub` | Legacy CLI repair stub (kept for CLI compatibility) |
 
 ## Development
 

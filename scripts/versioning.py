@@ -257,10 +257,18 @@ def inspect_active_versions(
     return inspect_stale_versions(root, days=-1.0, workstream=workstream, registry=registry)
 
 
+def is_readonly_config(proj: dict[str, str]) -> tuple[bool, str | None]:
+    raw = proj.get("versioning.readonly", "")
+    readonly = raw.casefold() in {"1", "true", "yes", "on"}
+    hint = proj.get("versioning.upstream_hint") or None
+    return readonly, hint
+
+
 class VersionStore:
     def __init__(self, root, registry=None, adapter=None, receipt_dir=None, timeout=15):
         self.root = Path(root).resolve()
         proj = _parse_projection_scalars(self.root)
+        self.readonly, self.upstream_hint = is_readonly_config(proj)
         legacy = self.root / ".docops" / "experiment_versions.json"
         self.path = resolve_registry_path(self.root, registry=registry, proj=proj)
         self.timeout = timeout
@@ -276,13 +284,15 @@ class VersionStore:
 
         if adapter_path:
             if not adapter_path.is_file():
-                raise ValueError("existing experiment registry requires its adapter; no second counter created")
-            spec = importlib.util.spec_from_file_location("docops_version_registry_adapter", adapter_path)
-            if spec is None or spec.loader is None:
-                raise ValueError(f"cannot load registry adapter: {adapter_path}")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            self.adapter = module
+                if not self.readonly:
+                    raise ValueError("existing experiment registry requires its adapter; no second counter created")
+            else:
+                spec = importlib.util.spec_from_file_location("docops_version_registry_adapter", adapter_path)
+                if spec is None or spec.loader is None:
+                    raise ValueError(f"cannot load registry adapter: {adapter_path}")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self.adapter = module
 
         configured_receipt_dir = receipt_dir or proj.get("versioning.receipt_dir")
         if configured_receipt_dir:
@@ -365,7 +375,16 @@ class VersionStore:
             **details,
         ))
 
+    def _ensure_writable(self) -> None:
+        if self.readonly:
+            suffix = f" ({self.upstream_hint})" if self.upstream_hint else ""
+            raise ValueError(
+                f"version registry is read-only in this checkout{suffix}; "
+                "allocate or mutate versions in the canonical repository"
+            )
+
     def request(self, *, workstream, scope, purpose, owner, request_id, kind="conversion", acceptance=()):
+        self._ensure_writable()
         if not SLUG.fullmatch(workstream) or not SLUG.fullmatch(scope):
             raise ValueError("workstream/scope must use lowercase underscore slugs")
         if not REQUEST_ID.fullmatch(request_id) or kind not in KINDS:
@@ -460,6 +479,7 @@ class VersionStore:
         return result
 
     def change(self, version, action, owner, message=None):
+        self._ensure_writable()
         owner = text_field(owner, "owner", 256)
         if action in ("note", "cancel"):
             message = text_field(message, "message")
@@ -502,6 +522,7 @@ class VersionStore:
             return self.describe(doc, version)
 
     def retire(self, version: str, owner: str, reason: str, *, force_active: bool = False) -> dict[str, Any]:
+        self._ensure_writable()
         owner = text_field(owner, "owner", 256)
         reason = text_field(reason, "reason")
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -594,7 +615,8 @@ def command(args) -> int:
             result = store.change(args.version, args.version_action, args.owner, getattr(args, "message", None))
         else:
             doc = store.load()
-            store.validate(doc)
+            if not store.readonly or store.adapter or doc.get("schema_version") == "docops_versions_v1":
+                store.validate(doc)
             if args.version_action == "show":
                 result = store.describe(doc, args.version, include_bindings=True)
             elif args.version_action == "history":

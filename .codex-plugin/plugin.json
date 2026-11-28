@@ -1,6 +1,6 @@
 {
   "name": "docops-logic",
-  "version": "0.4.0+codex.20261128075000",
+  "version": "0.4.1+codex.20261128151500",
   "description": "Low-token DocOps workflow with budgeted current projections, atomic shared version allocation, parallel workstream state, and deterministic constraints.",
   "author": {
     "name": "DocOps Logic"

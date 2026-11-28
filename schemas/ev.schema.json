@@ -22,7 +22,10 @@
     "owner": {"type": "string"},
     "summary": {"type": "string"},
     "note": {"type": "string"},
-    "evidence": {"type": "string"},
+    "evidence": {
+      "type": ["string", "array"],
+      "items": {"type": ["string", "object"]}
+    },
     "ref": {"type": "string"},
     "legacy_id": {"type": "string"},
     "count": {"type": "integer"}

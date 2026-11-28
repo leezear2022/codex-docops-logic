@@ -37,7 +37,10 @@ python <plugin-root>/scripts/dol.py version retire v58 --owner lead --reason "su
   unbound reservation. Its number stays consumed and its request remains logged.
 
 Configure custom registries and adapters in `.docops/projection.yaml` under
-`versioning:` (`registry`, `adapter`, `receipt_dir`, `stale_days`), or via CLI
-`--registry` / `--adapter`. Existing `.docops/experiment_versions.json` setups
+`versioning:` (`registry`, `adapter`, `receipt_dir`, `stale_days`, `readonly`,
+`upstream_hint`), or via CLI `--registry` / `--adapter`. Setting
+`versioning.readonly: true` on publication or reproduction clones blocks
+clone-local counter mutations while keeping `list`/`show`/`stale` read-only and
+silencing `R011` warnings. Existing `.docops/experiment_versions.json` setups
 (including `ise14-nph/workspace/ISE/scripts/experiment_version_registry.py`)
 continue to work out of the box without a second counter or migration.

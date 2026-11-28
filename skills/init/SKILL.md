@@ -15,19 +15,20 @@ Write:
 - .docops/k.jsonl
 - .docops/c.yaml
 - .docops/p.yaml
+- .docops/projection.yaml
 - .docops/ev.jsonl
 - AGENTS.md only if missing or safely appendable
 
 Prefer:
 - On Windows, prefer `& "<plugin-root>\scripts\dol.ps1" ...`; use `dol.cmd` from Command Prompt.
-- On Linux/macOS, use `python "<plugin-root>/scripts/dol.py" ...`.
+- On Linux/macOS, use `"<plugin-root>/scripts/dol" ...` (or `python3 "<plugin-root>/scripts/dol.py" ...`). Pass `-C <repo>` when invoking outside the target repository.
 
 ```bash
-python "<plugin-root>/scripts/dol.py" init <topic>
-python "<plugin-root>/scripts/dol.py" status
-python "<plugin-root>/scripts/dol.py" lint --soft
+"<plugin-root>/scripts/dol" init <topic>
+"<plugin-root>/scripts/dol" brief --max-tokens 1500
+"<plugin-root>/scripts/dol" lint --soft
 ```
 
 Rules:
-- Keep default context to AGENTS.md, .docops/s.md, .docops/c.yaml, and tail .docops/k.jsonl.
+- Keep startup context within `.docops/projection.yaml` budgets via `dol brief` (injecting `.docops/s.md`, `.docops/c.yaml`, and accepted `st=="acc"` cards in `.docops/k.jsonl`).
 - Do not create long docs unless explicitly enabled.

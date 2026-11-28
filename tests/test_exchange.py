@@ -437,6 +437,56 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out["round"], 0)
 
+    def test_attachments_auxiliary_files_and_r013_stale_lint(self) -> None:
+        dol.init_docops("ex-attach-demo", self.root)
+        att_script = self.root / "repro_check.py"
+        att_json = self.root / "bench_raw.json"
+        att_script.write_text("print('repro ok')\n", encoding="utf-8")
+        att_json.write_text('{"latency_ms": 1.25}\n', encoding="utf-8")
+
+        self.assertEqual(self.new_task()[0], 0)
+        self.assertEqual(self.cli("exchange", "start", self.task)[0], 0)
+        rc, out = self.deliver("--attach", "repro_check.py", "--attach", "bench_raw.json")
+        self.assertEqual(rc, 0, out)
+
+        # Also place legacy auxiliary files directly inside r001/ (matching boundflow real-world layout)
+        r001 = self.task_dir() / "r001"
+        (r001 / "audit_report_full.md").write_text("# Full narrative report\n", encoding="utf-8")
+        (r001 / "audit_external_original.json").write_text('{"external": true}\n', encoding="utf-8")
+
+        audit_note = self.root / "auditor_attack.py"
+        audit_note.write_text("assert 1 + 1 == 2\n", encoding="utf-8")
+        rc, out = self.audit_round_one("approve", "--attach", "auditor_attack.py")
+        self.assertEqual(rc, 0, out)
+
+        rc, val_out = self.cli("exchange", "validate", "--all")
+        self.assertEqual(rc, 0, val_out)
+        self.assertTrue((r001 / "attachments" / "repro_check.py").is_file())
+        self.assertTrue((r001 / "attachments" / "bench_raw.json").is_file())
+        self.assertTrue((r001 / "attachments" / "auditor_attack.py").is_file())
+
+        # Brief includes open exchange summary while task is unclosed (`approved`)
+        brief = dol.build_brief(self.root)
+        self.assertEqual(brief["open_exchange_count"], 1)
+        self.assertIn("DOCOPS EXCHANGE OPEN", brief["brief"])
+
+        # Backdate task updated timestamp > 7 days -> R013 fires in run_lint
+        st_path = self.task_dir() / "state.json"
+        st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+        st_obj["updated"] = "2026-08-01T00:00:00Z"
+        st_path.write_text(json.dumps(st_obj), encoding="utf-8")
+        lint_res = dol.run_lint(self.root)
+        self.assertIn("R013", lint_res["rule"])
+
+        # Tampering with an attached file is detected by exchange validate and R009
+        (r001 / "attachments" / "bench_raw.json").write_text('{"latency_ms": 999}\n', encoding="utf-8")
+        rc_tamper, tamper_out = self.cli("exchange", "validate", self.task)
+        self.assertEqual(rc_tamper, 1)
+        self.assertTrue(any("attachment hash mismatch" in e["why"] for e in tamper_out["errors"]))
+        lint_tamper = dol.run_lint(self.root)
+        self.assertFalse(lint_tamper["ok"])
+        self.assertIn("R009", lint_tamper["rule"])
+
 
 if __name__ == "__main__":
     unittest.main()

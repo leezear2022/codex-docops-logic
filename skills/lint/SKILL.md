@@ -35,7 +35,8 @@ Rules:
 - `R005` checks `hf` freshness against `s.md` / `handoff.md` timestamps (`> 24h` stale recurrence).
 - `R006` / `R007` evaluate repeated failures and commands in bounded recent windows with exact keys.
 - `R008` checks managed and unmanaged `docs/current/*.md` line/token budgets.
-- `R009` flags JSONL NUL bytes, corrupt rows, or duplicate event IDs (`dol migrate --dry-run`).
+- `R009` flags missing core `.docops/` files, JSONL NUL bytes, corrupt rows, duplicate event IDs (`dol migrate --dry-run`), and invalid `.docops/exchange/` state.
 - `R010` flags state/stage/health/next drift across `s.md`, `handoff.md`, and `docs/current/status.md` (`dol hf upd --sync-current`).
-- `R011` warns on stale `active` / `reserved` versions (`dol version stale`).
+- `R011` warns on stale `active` / `reserved` versions (`dol version stale`; automatically skipped when `versioning.readonly: true`).
 - `R012` warns on `cand` card bloat (`> 80%`) or `docs/current/` file-count sprawl (`> max_files`).
+- `R013` warns on open `.docops/exchange/` tasks idle for `> 7` days (`dol exchange status`).

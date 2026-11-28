@@ -75,8 +75,33 @@ EVENT_ID_RE = re.compile(r"^ev[0-9]{6,}$")
 EVENT_ID_SCAN_RE = re.compile(rb'"id"\s*:\s*"ev([0-9]+)"')
 CARD_ID_RE = re.compile(r"^[RCLXDESPAQ][0-9]{3,}$")
 WORKSTREAM_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+GENERIC_TOOL_CMDS = {
+    "apply_patch",
+    "command",
+    "edit",
+    "exec_command",
+    "read",
+    "tool",
+    "write",
+    "write_stdin",
+}
+BARE_TOOL_SIG_RE = re.compile(r"^[A-Za-z0-9_.-]+:[A-Za-z0-9_.+-]+$")
 
 _TLS = threading.local()
+
+
+def _caller_cwd() -> Path:
+    saved = getattr(_TLS, "caller_cwd", None)
+    return saved if isinstance(saved, Path) else Path.cwd().resolve()
+
+
+def _is_learnable_command(cmd: str) -> bool:
+    s = cmd.strip()
+    if not s or s.casefold() in GENERIC_TOOL_CMDS:
+        return False
+    if BARE_TOOL_SIG_RE.fullmatch(s):
+        return False
+    return True
 
 
 def _held_locks() -> set[Path]:
@@ -583,6 +608,11 @@ rule:
     if: kb_or_current_dir_bloat
     req: prune_cand_and_bound_current_files
     sev: w
+
+  - id: R013
+    if: exchange.open_days>7
+    req: audit_or_close_exchange_task
+    sev: w
 """
 
 
@@ -994,7 +1024,16 @@ def _render_compact_index(rows: list[dict[str, Any]], index_path: Path, root: Pa
 
 
 def _clip_state_field(key: str, val: str, limit: int = 320) -> str:
-    if key in {"next", "blk"} and len(val) > limit:
+    if key == "pr" and len(val) > 120:
+        stripped = val.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            items = [x.strip() for x in stripped[1:-1].split(",") if x.strip()]
+            if len(items) > 8:
+                head = ", ".join(items[:3])
+                tail = ", ".join(items[-3:])
+                return f"[{head}, ..., {tail}](count={len(items)}; see .docops/s.md)"
+        return val[:120] + "...(see .docops/s.md)"
+    if len(val) > limit:
         return val[:limit] + "...(see .docops/s.md)"
     return val
 
@@ -1113,7 +1152,11 @@ def render_session_context(
     cand_shown = 0
 
     for card in eligible_tail:
-        cline = compact_json({key: card[key] for key in context_fields if key in card})
+        card_obj = {key: card[key] for key in context_fields if key in card}
+        if isinstance(card_obj.get("v"), str) and len(card_obj["v"]) > 200:
+            cid_ref = card_obj.get("id", "card")
+            card_obj["v"] = card_obj["v"][:200] + f"...(see .docops/k.jsonl#{cid_ref})"
+        cline = compact_json(card_obj)
         next_acc = acc_shown + (1 if card.get("st") == "acc" else 0)
         next_cand = cand_shown + (1 if card.get("st") == "cand" else 0)
         summary_line = (
@@ -1617,9 +1660,17 @@ def validate_workspace(root: Path | None = None) -> dict[str, Any]:
             issue(label, "count must be an integer")
         if event.get("hist") is not None and not isinstance(event["hist"], bool):
             issue(label, "hist must be boolean")
-        for key in ["ts", "slug", "action", "cmd", "card", "ws", "ver", "owner", "summary", "note", "evidence", "ref", "legacy_id"]:
+        for key in ["ts", "slug", "action", "cmd", "card", "ws", "ver", "owner", "summary", "note", "ref", "legacy_id"]:
             if event.get(key) is not None and not isinstance(event[key], str):
                 issue(label, f"event field must be a string: {key}")
+        ev_field = event.get("evidence")
+        if ev_field is not None:
+            if isinstance(ev_field, str):
+                pass
+            elif isinstance(ev_field, list) and all(isinstance(x, (str, dict)) for x in ev_field):
+                pass
+            else:
+                issue(label, "event field must be a string or list of strings/objects: evidence")
 
     rules_path = docops_dir(root) / "c.yaml"
     if not rules_path.exists():
@@ -1941,6 +1992,7 @@ def cmd_hf_upd(args: argparse.Namespace) -> int:
     root = repo_root()
     state = read_state(root)
     ts = now_iso()
+    note_val = (getattr(args, "note", None) or "").strip()
     active_ws = list_workstreams(root, stat="active")
     summary = render_template(
         "handoff.md",
@@ -1955,6 +2007,8 @@ def cmd_hf_upd(args: argparse.Namespace) -> int:
         read="\n".join(f"- {item}" for item in projection_read_order(root)),
         updated=ts,
     )
+    if note_val:
+        summary = summary.rstrip() + f"\nnote: {_markdown_value(note_val)}\n"
     if active_ws:
         ws_lines = ["", "workstreams:"]
         for row in active_ws:
@@ -1965,7 +2019,24 @@ def cmd_hf_upd(args: argparse.Namespace) -> int:
         summary = summary.rstrip() + "\n" + "\n".join(ws_lines) + "\n"
 
     path = docops_dir(root) / "handoff.md"
+    archived_handoff: str | None = None
     with docops_lock(docops_dir(root) / ".hf.lock"):
+        if path.is_file():
+            prev_bytes = path.read_bytes()
+            prev_text = prev_bytes.decode("utf-8", errors="replace")
+            is_unmanaged = "<!-- docops-managed-handoff:v1 -->" not in prev_text
+            if prev_bytes.strip() and (bool(getattr(args, "archive", False)) or is_unmanaged):
+                digest = sha256_bytes(prev_bytes)[:12].lower()
+                h_arc_dir = docops_dir(root) / "archive" / "handoffs"
+                h_arc_dir.mkdir(parents=True, exist_ok=True)
+                existing_arc = sorted(h_arc_dir.glob(f"*.{digest}.md"))
+                if existing_arc:
+                    arc_target = existing_arc[0]
+                else:
+                    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    arc_target = h_arc_dir / f"handoff.{ts_slug}.{digest}.md"
+                    write_bytes_atomic(arc_target, prev_bytes)
+                archived_handoff = str(arc_target.relative_to(root)).replace("\\", "/")
         write_file_atomic(path, summary)
 
     synced_current: list[str] = []
@@ -1994,8 +2065,10 @@ def cmd_hf_upd(args: argparse.Namespace) -> int:
         long_path = root / "docs" / "workstreams" / topic / "transfer" / "handoff.md"
         write_file_atomic(long_path, summary)
         long_doc = str(long_path.relative_to(root))
-    event = append_event("hf", root, path=str(path.relative_to(root)))
+    event = append_event("hf", root, path=str(path.relative_to(root)), summary=note_val or None)
     out: dict[str, Any] = {"ok": True, "hf": str(path.relative_to(root)), "doc": long_doc, "event": event["id"]}
+    if archived_handoff:
+        out["archived_handoff"] = archived_handoff
     if synced_current:
         out["synced_current"] = synced_current
     print_json(out)
@@ -2157,9 +2230,9 @@ def prune_cards(
             if ev.get("ty") == "kb" and isinstance(ev.get("card"), str) and isinstance(ev.get("ts"), str):
                 ev_ts_by_card.setdefault(ev["card"], ev["ts"])
 
-    with docops_lock(docops_dir(root_path) / ".kb.lock"):
+    def _select_targets() -> list[dict[str, Any]]:
         ordered = deduplicated_cards_ordered(root_path)
-        targets: list[dict[str, Any]] = []
+        matched: list[dict[str, Any]] = []
         for card in ordered:
             if card.get("st") != st:
                 continue
@@ -2168,15 +2241,28 @@ def prune_cards(
             dt = parse_dt(str(raw_ts)) if raw_ts else None
             if dt is None:
                 if include_undated:
-                    targets.append(card)
+                    matched.append(card)
                 continue
             age_days = (ref_now - dt).total_seconds() / 86400.0
             if age_days >= older_than_days:
-                targets.append(card)
+                matched.append(card)
+        return matched
 
+    if not apply:
+        targets = _select_targets()
+        return {
+            "ok": True,
+            "mode": "dry-run",
+            "count": len(targets),
+            "cards": [str(c["id"]) for c in targets],
+            "event": None,
+        }
+
+    with docops_lock(docops_dir(root_path) / ".kb.lock"):
+        targets = _select_targets()
         pruned_ids = [str(c["id"]) for c in targets]
         ev_id: str | None = None
-        if apply and targets:
+        if targets:
             ts = now_iso()
             why = reason or f"pruned {st} older than {older_than_days}d"
             for card in targets:
@@ -2241,8 +2327,10 @@ def run_learn(root: Path | None = None) -> dict[str, Any]:
 
     cmd_counts: Counter[str] = Counter()
     for event in [*events[-200:], *trace_events[-500:]]:
-        if event.get("ty") == "cmd" and event.get("cmd"):
-            cmd_counts[str(event["cmd"])] += 1
+        if event.get("ty") in {"cmd", "va"} and event.get("cmd"):
+            raw_cmd = str(event["cmd"])
+            if _is_learnable_command(raw_cmd):
+                cmd_counts[raw_cmd] += 1
     for cmd, count in sorted(cmd_counts.items()):
         card_key = "cmd." + slugify(cmd).replace("-", ".")
         if count >= 3 and card_key not in cards_by_key:
@@ -2358,15 +2446,22 @@ def run_lint(root: Path | None = None, soft: bool = False) -> dict[str, Any]:
         if str(r.get("disabled", "")).casefold() in {"1", "true", "yes"}
     }
     base_rules = set(rules) if rules else {"R001", "R002", "R003", "R004", "R005", "R006", "R007"}
-    enabled = (base_rules | {"R009", "R010", "R011", "R012"}) - disabled
+    enabled = (base_rules | {"R009", "R010", "R011", "R012", "R013"}) - disabled
     values = parse_projection_scalars(root_path)
     issues: list[dict[str, Any]] = []
 
     def rule_sev(rid: str, default_sev: str) -> str:
         return rules.get(rid, {}).get("sev", default_sev)
 
-    # R009: Data integrity fast scan (NUL bytes, corrupt JSONL, duplicate event IDs, invalid prom.st)
+    # R009: Data integrity fast scan (missing core files, NUL bytes, corrupt JSONL, duplicate event IDs, invalid prom.st, exchange integrity)
     integrity_errors: list[str] = []
+    missing_core_files = [
+        f".docops/{fname}"
+        for fname in ("s.md", "c.yaml", "k.jsonl", "ev.jsonl", "p.yaml")
+        if not (docops_dir(root_path) / fname).is_file()
+    ]
+    for mpath in missing_core_files:
+        integrity_errors.append(f"missing required file: {mpath}")
     raw_events = _read_jsonl_tolerant(
         event_path(root_path),
         ".docops/ev.jsonl",
@@ -2389,19 +2484,37 @@ def run_lint(root: Path | None = None, soft: bool = False) -> dict[str, Any]:
             seen_ids.add(eid)
         if ev.get("ty") == "prom" and ev.get("st") in {"acc", "ret"}:
             bad_prom_st += 1
+
+    ex_errors_count = 0
+    if exchange_root(root_path).is_dir():
+        ex_val = validate_exchange(root_path)
+        if not ex_val["ok"]:
+            ex_errors_count = len(ex_val["errors"])
+            first_ex = ex_val["errors"][0]
+            integrity_errors.append(
+                f"{ex_errors_count} exchange error(s) (first: {first_ex['why']})"
+            )
+
     if "R009" in enabled and (integrity_errors or dup_count > 0 or bad_prom_st > 0):
         parts = list(integrity_errors[:3])
         if dup_count:
             parts.append(f"{dup_count} duplicate event ID(s)")
         if bad_prom_st:
             parts.append(f"{bad_prom_st} legacy prom.st row(s)")
+        fixes_r009: list[str] = []
+        if missing_core_files:
+            fixes_r009.append("dol init <topic>")
+        if dup_count or bad_prom_st or (integrity_errors and not missing_core_files and not ex_errors_count):
+            fixes_r009.append("dol migrate --dry-run, then dol migrate --apply")
+        if ex_errors_count:
+            fixes_r009.append("dol exchange validate --all")
         add_issue(
             issues,
             "R009",
             rule_sev("R009", "b"),
             "docops.integrity",
             "; ".join(parts),
-            "dol migrate --dry-run, then dol migrate --apply",
+            "; ".join(fixes_r009) or "dol migrate --dry-run, then dol migrate --apply",
         )
 
     events = event_index(raw_events)
@@ -2526,11 +2639,15 @@ def run_lint(root: Path | None = None, soft: bool = False) -> dict[str, Any]:
         if missing_fail:
             add_issue(issues, "R006", rule_sev("R006", "s"), "L.cand", "fail.same>=2 suggests lesson", "dol learn")
 
-    # R007: Windowed repeated command check across tool_trace.jsonl and recent cmd events
+    # R007: Windowed repeated command check across tool_trace.jsonl and recent cmd/va events (excluding bare tool signatures)
     if "R007" in enabled:
         trace_rows = _read_jsonl_tolerant(tool_trace_path(root_path), ".docops/tool_trace.jsonl", lambda *_: None) if tool_trace_path(root_path).is_file() else []
-        recent_cmds = [e for e in events if e.get("ty") == "cmd"][-100:] + trace_rows[-500:]
-        cmd_counts = Counter(str(e.get("cmd")) for e in recent_cmds if e.get("cmd"))
+        recent_cmds = [e for e in events if e.get("ty") in {"cmd", "va"}][-150:] + trace_rows[-500:]
+        cmd_counts = Counter(
+            str(e.get("cmd"))
+            for e in recent_cmds
+            if e.get("cmd") and _is_learnable_command(str(e.get("cmd")))
+        )
         missing_cmd = [
             cmd for cmd, cnt in cmd_counts.items()
             if cnt >= 3 and ("cmd." + slugify(cmd).replace("-", ".")) not in active_keys
@@ -2607,8 +2724,8 @@ def run_lint(root: Path | None = None, soft: bool = False) -> dict[str, Any]:
         except ValueError:
             pass
 
-    # R011: Stale open experiment versions (read-only)
-    if "R011" in enabled:
+    # R011: Stale open experiment versions (read-only; skipped on frozen readonly clone registries)
+    if "R011" in enabled and not projection_bool(root_path, "versioning.readonly", False):
         _scripts_dir = str(Path(__file__).resolve().parent)
         if _scripts_dir not in sys.path:
             sys.path.insert(0, _scripts_dir)
@@ -2657,6 +2774,39 @@ def run_lint(root: Path | None = None, soft: bool = False) -> dict[str, Any]:
                     )
             except ValueError:
                 pass
+
+    # R013: Stale unclosed cross-agent exchange tasks
+    if "R013" in enabled and exchange_root(root_path).is_dir():
+        ex_stale_days = float(values.get("retention.exchange_stale_days", "7"))
+        stale_ex: list[str] = []
+        for tdir in sorted(p for p in exchange_root(root_path).glob("*") if p.is_dir()):
+            sp = tdir / "state.json"
+            if not sp.is_file():
+                continue
+            try:
+                tstate = json.loads(read_text(sp))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(tstate, dict):
+                continue
+            tstatus = str(tstate.get("status", ""))
+            if not tstatus or tstatus == "closed":
+                continue
+            tdt = parse_dt(str(tstate.get("updated") or tstate.get("created") or ""))
+            age_d = (now_utc - tdt).total_seconds() / 86400.0 if tdt is not None else None
+            if age_d is None or age_d >= ex_stale_days:
+                stale_ex.append(f"{tstate.get('task', tdir.name)}({tstatus})")
+        if stale_ex:
+            sample_ex = ", ".join(stale_ex[:5])
+            more_ex = f" (+{len(stale_ex) - 5} more)" if len(stale_ex) > 5 else ""
+            add_issue(
+                issues,
+                "R013",
+                rule_sev("R013", "w"),
+                "exchange.stale",
+                f"{len(stale_ex)} open exchange task(s) older than {int(ex_stale_days)}d: {sample_ex}{more_ex}",
+                "dol exchange status, then audit, respond, or close stale tasks",
+            )
 
     block = any(i["sev"] == "b" for i in issues)
     miss = []
@@ -2717,17 +2867,47 @@ def build_brief(
         ver_lines = [
             "DOCOPS OPEN VERSIONS",
             " ".join(
-                f"{v['version']}({v['workstream']}:{v['scope']}:{v['status']})"
-                for v in active_versions[:10]
+                f"{v['version']}({v['workstream']}:{v['status']})"
+                for v in active_versions[:8]
             ),
         ]
-        if len(active_versions) > 10:
+        if len(active_versions) > 8:
             ver_lines.append(f"open_versions_total={len(active_versions)} (run 'dol version list --status active')")
+    open_exchange: list[str] = []
+    if exchange_root(root_path).is_dir():
+        for tdir in sorted(p for p in exchange_root(root_path).glob("*") if p.is_dir()):
+            sp = tdir / "state.json"
+            if not sp.is_file():
+                continue
+            try:
+                tstate = json.loads(read_text(sp))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(tstate, dict) and tstate.get("status") not in {None, "", "closed"}:
+                open_exchange.append(f"{tstate.get('task', tdir.name)}({tstate.get('status')})")
+
+    ex_lines: list[str] = []
+    if open_exchange:
+        ex_lines = [
+            "DOCOPS EXCHANGE OPEN",
+            " ".join(open_exchange[:6])
+            + (f" (+{len(open_exchange) - 6} more)" if len(open_exchange) > 6 else ""),
+        ]
+
     ptr_lines: list[str] = []
     if read_order:
-        ptr_lines = ["DOCOPS READ ON DEMAND", " ".join(read_order[:8])]
+        ptr_cap = max(60, min(180, budget // 6))
+        chosen_ptrs: list[str] = []
+        for item in read_order[:8]:
+            probe_ptr = " ".join([*chosen_ptrs, item])
+            if chosen_ptrs and estimated_tokens(probe_ptr) > ptr_cap:
+                break
+            chosen_ptrs.append(item)
+        omitted_ptrs = len(read_order) - len(chosen_ptrs)
+        suffix_ptr = f" (+{omitted_ptrs} more in .docops/projection.yaml)" if omitted_ptrs > 0 else ""
+        ptr_lines = ["DOCOPS READ ON DEMAND", " ".join(chosen_ptrs) + suffix_ptr]
 
-    extra_block = "\n".join([*ver_lines, *ptr_lines]).strip()
+    extra_block = "\n".join([*ver_lines, *ex_lines, *ptr_lines]).strip()
     extra_toks = estimated_tokens(extra_block) + 4 if extra_block else 0
     core_budget = max(64, budget - extra_toks)
     core_ctx = render_session_context(
@@ -2751,6 +2931,7 @@ def build_brief(
         "estimated_tokens": estimated_tokens(full_text),
         "open_version_count": len(active_versions),
         "open_versions": active_versions[:10],
+        "open_exchange_count": len(open_exchange),
         "read_order": read_order,
         "brief": full_text,
     }
@@ -2853,6 +3034,18 @@ def run_migrate(
         else b""
     )
 
+    def _stage_validate_migration() -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp_sbx:
+            sbx_root = Path(tmp_sbx)
+            sbx_docops = sbx_root / DOCOPS
+            sbx_docops.mkdir(parents=True)
+            for fname in ("s.md", "c.yaml", "p.yaml", "k.jsonl"):
+                src_f = d / fname
+                if src_f.is_file():
+                    shutil.copy2(src_f, sbx_docops / fname)
+            write_bytes_atomic(sbx_docops / "ev.jsonl", new_ev_bytes)
+            return validate_workspace(sbx_root)
+
     cand_preview = prune_cards(
         root_path,
         older_than_days=prune_cand_days if prune_cand_days is not None else 14.0,
@@ -2861,8 +3054,10 @@ def run_migrate(
     )
 
     if not apply:
-        return {
-            "ok": True,
+        staged_preview = _stage_validate_migration()
+        post_err_count = len(corrupt_lines) + len(staged_preview["errors"])
+        out_dry: dict[str, Any] = {
+            "ok": post_err_count == 0,
             "mode": "dry-run",
             "ev_bytes_before": len(raw_ev_bytes),
             "ev_bytes_after_estimate": len(new_ev_bytes),
@@ -2875,10 +3070,18 @@ def run_migrate(
             "duplicate_ids_to_renumber": duplicate_ids_fixed,
             "stale_cand_cards_14d": cand_preview["count"],
             "validate_errors_before": len(before_val["errors"]),
-            "validate_errors_after_estimate": 0 if not corrupt_lines else len(corrupt_lines),
+            "validate_errors_after_estimate": post_err_count,
         }
+        if staged_preview["errors"]:
+            out_dry["post_validate_sample_errors"] = staged_preview["errors"][:10]
+        return out_dry
 
     with docops_lock(d / ".migrate.lock"), docops_lock(d / ".ev.lock"), docops_lock(d / ".kb.lock"), docops_lock(d / ".state.lock"):
+        # 1. Validate in staging directory BEFORE creating backup directories or touching live files
+        check = _stage_validate_migration()
+        if not check["ok"]:
+            raise RuntimeError(f"post-migration validation failed; live files untouched: {check['errors'][:5]}")
+
         ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         mig_dir = d / "archive" / "migrations" / ts_slug
         suffix = 1
@@ -2887,7 +3090,7 @@ def run_migrate(
             suffix += 1
         mig_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Exact preimage backups + SHA-256 manifest
+        # 2. Exact preimage backups + SHA-256 manifest
         ev_backup = mig_dir / "ev.jsonl.bak"
         write_bytes_atomic(ev_backup, raw_ev_bytes)
         raw_kb_bytes = kpath.read_bytes() if kpath.is_file() else b""
@@ -2921,20 +3124,6 @@ def run_migrate(
             "nul_bytes_removed": nul_bytes_removed,
         }
         write_json_atomic(mig_dir / "manifest.json", manifest)
-
-        # 2. Validate in staging directory before touching live files
-        with tempfile.TemporaryDirectory() as tmp_sbx:
-            sbx_root = Path(tmp_sbx)
-            sbx_docops = sbx_root / DOCOPS
-            sbx_docops.mkdir(parents=True)
-            for fname in ("s.md", "c.yaml", "p.yaml", "k.jsonl"):
-                src_f = d / fname
-                if src_f.is_file():
-                    shutil.copy2(src_f, sbx_docops / fname)
-            write_bytes_atomic(sbx_docops / "ev.jsonl", new_ev_bytes)
-            check = validate_workspace(sbx_root)
-            if not check["ok"]:
-                raise RuntimeError(f"post-migration validation failed; live files untouched: {check['errors'][:5]}")
 
         # 3. Commit live ev.jsonl, .ev_seq, and state pointers if needed
         write_bytes_atomic(epath, new_ev_bytes)
@@ -3000,6 +3189,7 @@ def run_solve_stub(mode: str, root: Path | None = None) -> dict[str, Any]:
         "state.health.conflict": "state.set",
         "version.stale": "version.stale",
         "kb.cand.backlog": "kb.prune",
+        "exchange.stale": "exchange.status",
     }
     fixes = [fix_map.get(m, str(m)) for m in lint.get("miss", [])]
     if mode == "check":
@@ -3110,25 +3300,73 @@ def task_id_arg(value: str) -> str:
 
 
 @contextmanager
-def task_lock(tdir: Path):
+def task_lock(tdir: Path, timeout: float | None = None):
+    wait_s = timeout if timeout is not None else float(os.environ.get("DOCOPS_EXCHANGE_LOCK_TIMEOUT", "0.35"))
     lock = tdir / ".lock"
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
+        with docops_lock(lock, timeout=wait_s):
+            yield
+    except RuntimeError as exc:
         raise ExchangeError(
             "task is locked by another writer",
             miss=[str(lock)],
             fix=["retry in a few seconds; delete a stale .lock only if no writer is active"],
         ) from exc
-    os.write(fd, f"{os.getpid()} {now_iso()}\n".encode("utf-8"))
-    os.close(fd)
-    try:
-        yield
-    finally:
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
+
+
+def _resolve_input_file(raw_path: str) -> Path:
+    cand = Path(raw_path)
+    if cand.is_absolute():
+        return cand
+    caller_cand = _caller_cwd() / cand
+    if caller_cand.is_file():
+        return caller_cand
+    return repo_root() / cand
+
+
+def _copy_exchange_attachments(tdir: Path, rnd: int, raw_paths: list[str]) -> list[dict[str, Any]]:
+    if not raw_paths:
+        return []
+    att_dir = tdir / f"r{rnd:03d}" / "attachments"
+    seen_names: set[str] = set()
+    staged: list[tuple[Path, str, bytes, str]] = []
+    for raw in raw_paths:
+        src = _resolve_input_file(raw)
+        if not src.is_file():
+            raise ExchangeError("attachment file not found", miss=[raw])
+        name = Path(raw).name
+        if not name or name in {".", ".."} or "/" in name or "\\" in name:
+            raise ExchangeError("invalid attachment filename", miss=[raw])
+        if name in seen_names:
+            raise ExchangeError("duplicate attachment filename in same submission", miss=[name])
+        seen_names.add(name)
+        data = src.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        dest = att_dir / name
+        if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() != digest:
+            raise ExchangeError("attachment already exists with different content", miss=[str(dest)])
+        staged.append((dest, name, data, digest))
+
+    records: list[dict[str, Any]] = []
+    for dest, name, data, digest in staged:
+        if not dest.exists():
+            write_bytes_atomic(dest, data)
+        records.append({
+            "name": name,
+            "path": f"r{rnd:03d}/attachments/{name}",
+            "bytes": len(data),
+            "sha256": digest,
+        })
+    return records
+
+
+def _append_attachments_md(body: str, attachments: list[dict[str, Any]]) -> str:
+    if not attachments:
+        return body
+    lines = ["", "## Attachments", ""]
+    for item in attachments:
+        lines.append(f"- `{item['path']}` (`{item['bytes']}` bytes, sha256 `{item['sha256'][:16]}...`)")
+    return body.rstrip() + "\n" + "\n".join(lines) + "\n"
 
 
 def read_task_state(tdir: Path) -> dict[str, Any]:
@@ -3248,7 +3486,7 @@ def cmd_exchange_new(args: argparse.Namespace) -> int:
         raise ExchangeError("task already exists", miss=[str(tdir)], fix=["choose another --id"])
     request_text = clip(args.request)
     if args.request_file:
-        rfile = Path(args.request_file)
+        rfile = _resolve_input_file(args.request_file)
         if not rfile.is_file():
             raise ExchangeError("request file not found", miss=[args.request_file])
         request_text = clip(read_text(rfile))
@@ -3339,7 +3577,8 @@ def cmd_exchange_deliver(args: argparse.Namespace) -> int:
                     )
         transition(state, "ready_for_audit")
         rnd = int(state["round"]) + 1
-        meta = {
+        attachments = _copy_exchange_attachments(tdir, rnd, list(getattr(args, "attach", None) or []))
+        meta: dict[str, Any] = {
             "doc": f"{args.task}/r{rnd:03d}/delivery",
             "type": "delivery",
             "task": args.task,
@@ -3356,6 +3595,8 @@ def cmd_exchange_deliver(args: argparse.Namespace) -> int:
             "risks": [clip(item) for item in args.risks],
             "open_questions": [clip(item) for item in args.question],
         }
+        if attachments:
+            meta["attachments"] = attachments
         va_lines = "\n".join(f"- `{v['cmd']}` -> {v['result']}" for v in va) or "- (none recorded)"
         body = render_template(
             "exchange-delivery.md",
@@ -3373,6 +3614,7 @@ def cmd_exchange_deliver(args: argparse.Namespace) -> int:
             risks=md_list(meta["risks"]),
             open_questions=md_list(meta["open_questions"]),
         )
+        body = _append_attachments_md(body, attachments)
         write_exchange_doc(tdir, state, "delivery", rnd, meta, body)
         state["round"] = rnd
         write_task_state(tdir, state)
@@ -3433,7 +3675,8 @@ def cmd_exchange_audit_submit(args: argparse.Namespace) -> int:
                 "request_changes requires at least one --finding",
                 fix=["--finding 'severity|path|evidence|advice'"],
             )
-        meta = {
+        attachments = _copy_exchange_attachments(tdir, rnd, list(getattr(args, "attach", None) or []))
+        meta: dict[str, Any] = {
             "doc": f"{args.task}/r{rnd:03d}/audit",
             "type": "audit",
             "task": args.task,
@@ -3446,6 +3689,8 @@ def cmd_exchange_audit_submit(args: argparse.Namespace) -> int:
             "findings": findings,
             "summary": clip(args.summary),
         }
+        if attachments:
+            meta["attachments"] = attachments
         body = render_template(
             "exchange-audit.md",
             doc=meta["doc"],
@@ -3458,6 +3703,7 @@ def cmd_exchange_audit_submit(args: argparse.Namespace) -> int:
             findings=render_findings_md(findings),
             summary=meta["summary"] or "(none)",
         )
+        body = _append_attachments_md(body, attachments)
         target = "approved" if args.verdict == "approve" else "changes_requested"
         transition(state, target)
         if target == "approved":
@@ -3643,12 +3889,20 @@ def validate_exchange(root: Path | None = None, task_id: str | None = None) -> d
         for json_file in sorted(tdir.rglob("*.json")):
             if json_file.name in {"state.json"} or json_file.name.endswith(".tmp"):
                 continue
-            rel = json_file.relative_to(tdir).with_suffix("")
-            if json_file.parent == tdir:
-                disk_id = f"{name}/{rel.name}"
-            else:
-                disk_id = f"{name}/{rel.parent.name}/{rel.name}"
-            if disk_id not in indexed:
+            rel_parts = json_file.relative_to(tdir).parts
+            if "attachments" in rel_parts:
+                continue
+            stem = json_file.stem
+            disk_id: str | None = None
+            if len(rel_parts) == 1 and stem in {"request", "closure"}:
+                disk_id = f"{name}/{stem}"
+            elif (
+                len(rel_parts) == 2
+                and ROUND_RE.fullmatch(rel_parts[0])
+                and (stem in {"delivery", "audit"} or RESPONSE_DOC_RE.fullmatch(stem))
+            ):
+                disk_id = f"{name}/{rel_parts[0]}/{stem}"
+            if disk_id is not None and disk_id not in indexed:
                 issue(json_file, "unindexed document not present in state docs")
 
         deliveries: dict[int, dict[str, Any]] = {}
@@ -3748,6 +4002,24 @@ def validate_exchange(root: Path | None = None, task_id: str | None = None) -> d
             elif dtype == "closure" and meta.get("resolution") not in CLOSURE_RESOLUTIONS:
                 issue(json_path, f"invalid closure resolution: {meta.get('resolution')}")
 
+            if dtype in {"delivery", "audit"} and "attachments" in meta:
+                atts = meta.get("attachments")
+                if not isinstance(atts, list):
+                    issue(json_path, "attachments must be a list")
+                else:
+                    for att in atts:
+                        if not isinstance(att, dict) or not {"name", "path", "sha256"}.issubset(att):
+                            issue(json_path, "attachment entry must contain name, path, and sha256")
+                            continue
+                        att_rel = str(att["path"])
+                        att_path = (tdir / att_rel).resolve()
+                        if tdir.resolve() not in att_path.parents or not att_path.is_file():
+                            issue(att_path, f"missing or invalid attachment: {att_rel}")
+                            continue
+                        actual_att_sha = hashlib.sha256(att_path.read_bytes()).hexdigest()
+                        if actual_att_sha != att.get("sha256"):
+                            issue(att_path, "attachment hash mismatch; file was modified after writing")
+
         for rnd, audit in audits.items():
             audit_file = tdir / f"r{rnd:03d}" / "audit.json"
             delivery = deliveries.get(rnd)
@@ -3804,6 +4076,7 @@ def cmd_exchange_validate(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dol", description="DocOps Logic Phase 1 CLI")
+    parser.add_argument("-C", "--root", dest="repo_root", help="run as if dol was started in <path>")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     _scripts_dir = str(Path(__file__).resolve().parent)
@@ -3928,6 +4201,8 @@ def build_parser() -> argparse.ArgumentParser:
     hf_sub = p_hf.add_subparsers(dest="hf_cmd", required=True)
     p = hf_sub.add_parser("upd", help="update handoff summary")
     p.add_argument("--sync-current", action="store_true", help="also refresh managed docs/current projections")
+    p.add_argument("--note", help="optional milestone note recorded in handoff and event log")
+    p.add_argument("--archive", action="store_true", help="archive existing handoff.md preimage before updating")
     p.set_defaults(func=cmd_hf_upd)
 
     p = sub.add_parser("compact", help="archive and compact managed current docs")
@@ -4050,6 +4325,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limits", action="append", default=[])
     p.add_argument("--risks", action="append", default=[])
     p.add_argument("--question", action="append", default=[])
+    p.add_argument("--attach", action="append", default=[], help="copy supplemental file into rNNN/attachments/; repeatable")
     p.set_defaults(func=cmd_exchange_deliver)
 
     p = x_sub.add_parser("audit-start", help="begin auditing the current round")
@@ -4061,6 +4337,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verdict", required=True, choices=sorted(AUDIT_VERDICTS))
     p.add_argument("--finding", action="append", default=[], help="'severity|path|evidence|advice'; repeatable")
     p.add_argument("--summary", default="")
+    p.add_argument("--attach", action="append", default=[], help="copy supplemental file into rNNN/attachments/; repeatable")
     p.set_defaults(func=cmd_exchange_audit_submit)
 
     p = x_sub.add_parser("respond", help="respond to one audit finding")
@@ -4094,7 +4371,17 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
+    caller_cwd = Path.cwd().resolve()
+    _TLS.caller_cwd = caller_cwd
+    target_root: Path | None = None
+    if getattr(args, "repo_root", None):
+        target_root = Path(args.repo_root).expanduser().resolve()
+        if not target_root.is_dir():
+            print_json({"ok": False, "miss": [str(args.repo_root)], "why": "target repository directory does not exist", "fix": ["pass an existing directory to -C / --root"]})
+            return 1
     try:
+        if target_root is not None:
+            os.chdir(target_root)
         return int(args.func(args))
     except ExchangeError as exc:
         print_json({"ok": False, "miss": exc.miss, "why": exc.why, "fix": exc.fix})
@@ -4111,6 +4398,10 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         print_json({"ok": False, "miss": ["lock"], "why": str(exc), "fix": ["wait for active writer or inspect stale lock"]})
         return 1
+    finally:
+        if target_root is not None:
+            os.chdir(caller_cwd)
+        _TLS.caller_cwd = None
 
 
 if __name__ == "__main__":

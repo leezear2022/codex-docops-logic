@@ -16,7 +16,7 @@ class PluginContractTests(unittest.TestCase):
 
     def test_manifest_required_fields_and_version(self) -> None:
         self.assertEqual(self.manifest["name"], "docops-logic")
-        self.assertEqual(self.manifest["version"].split("+", 1)[0], "0.4.0")
+        self.assertEqual(self.manifest["version"].split("+", 1)[0], "0.4.1")
         self.assertRegex(
             self.manifest["version"],
             r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$",
@@ -48,6 +48,7 @@ class PluginContractTests(unittest.TestCase):
             self.assertTrue(description)
             self.assertNotIn(name, names)
             names.add(name)
+        self.assertNotIn("docops-solve", names)
 
     def test_public_metadata_targets_exist_in_checkout(self) -> None:
         self.assertTrue((ROOT / "README.md").is_file())
@@ -73,6 +74,7 @@ class PluginContractTests(unittest.TestCase):
     def test_windows_launchers_are_shipped(self) -> None:
         self.assertTrue((ROOT / "scripts" / "dol.ps1").is_file())
         self.assertTrue((ROOT / "scripts" / "dol.cmd").is_file())
+        self.assertTrue((ROOT / "scripts" / "dol").is_file())
 
 
 if __name__ == "__main__":

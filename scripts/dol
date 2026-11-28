@@ -1,0 +1,20 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DOL_SCRIPT="$SCRIPT_DIR/dol.py"
+
+if [ -n "${DOCOPS_PYTHON:-}" ]; then
+    exec "$DOCOPS_PYTHON" "$DOL_SCRIPT" "$@"
+fi
+
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        if "$candidate" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+            exec "$candidate" "$DOL_SCRIPT" "$@"
+        fi
+    fi
+done
+
+echo "DocOps Logic requires Python 3.11 or newer. Install Python 3.11+, or set DOCOPS_PYTHON=/path/to/python3." >&2
+exit 127

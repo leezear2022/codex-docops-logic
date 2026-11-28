@@ -459,6 +459,144 @@ class DocOpsTests(unittest.TestCase):
         self.assertIn("blk: Missing resolver", handoff)
         self.assertIn("- docs/current/status.md", handoff)
 
+    def test_migrate_handles_array_evidence_and_readonly_dry_run(self) -> None:
+        self.init("array-evidence")
+        epath = self.root / ".docops" / "ev.jsonl"
+        # Append historical array evidence rows (list[str] and list[dict]) + cmd noise + duplicate ID
+        dol.append_jsonl(epath, {
+            "id": "ev000002",
+            "ts": "2026-09-12T10:10:39Z",
+            "ty": "va",
+            "st": "s01",
+            "result": "pass",
+            "evidence": ["artifacts/wave01.json", "artifacts/wave02.json"],
+        })
+        dol.append_jsonl(epath, {
+            "id": "ev000002",
+            "ts": "2026-09-12T10:10:40Z",
+            "ty": "va",
+            "st": "s01",
+            "result": "pass",
+            "evidence": [{"arm": "serial", "path": "summary.json", "wall_seconds": 0.54}],
+        })
+        dol.append_jsonl(epath, {
+            "id": "ev000003",
+            "ts": "2026-09-12T10:10:41Z",
+            "ty": "cmd",
+            "cmd": "Bash:python",
+        })
+
+        # Verify dry-run works without creating lockfiles even on read-only .docops directory
+        d = self.root / ".docops"
+        if os.name != "nt":
+            d.chmod(0o555)
+        try:
+            dry_prune = dol.prune_cards(self.root, older_than_days=14.0, apply=False)
+            self.assertEqual(dry_prune["mode"], "dry-run")
+            dry_mig = dol.run_migrate(self.root, apply=False)
+            self.assertTrue(dry_mig["ok"])
+            self.assertEqual(dry_mig["validate_errors_after_estimate"], 0)
+            self.assertFalse((d / ".kb.lock").exists())
+        finally:
+            if os.name != "nt":
+                d.chmod(0o755)
+
+        applied = dol.run_migrate(self.root, apply=True)
+        self.assertTrue(applied["ok"])
+        self.assertEqual(applied["validate_errors_after"], 0)
+        self.assertTrue(dol.validate_workspace(self.root)["ok"])
+
+        # Also verify that if an unfixable semantic error exists, dry-run reports exact error count and apply creates no orphan backup dir
+        dol.append_jsonl(epath, {
+            "id": "ev900001",
+            "ts": "2026-09-12T11:00:00Z",
+            "ty": "va",
+            "st": "s01",
+            "result": "bogus_result",
+        })
+        mig_dirs_before = list((d / "archive" / "migrations").glob("*")) if (d / "archive" / "migrations").exists() else []
+        bad_dry = dol.run_migrate(self.root, apply=False)
+        self.assertFalse(bad_dry["ok"])
+        self.assertEqual(bad_dry["validate_errors_after_estimate"], 1)
+        with self.assertRaises(RuntimeError):
+            dol.run_migrate(self.root, apply=True)
+        mig_dirs_after = list((d / "archive" / "migrations").glob("*")) if (d / "archive" / "migrations").exists() else []
+        self.assertEqual(len(mig_dirs_before), len(mig_dirs_after))
+
+    def test_brief_clips_giant_pr_list_and_long_acc_cards(self) -> None:
+        self.init("brief-fairness")
+        pr_str = "[" + ", ".join(str(i) for i in range(60, 310)) + "]"
+        dol.update_state(self.root, pr=pr_str, next="verify dyadic buckets")
+        # Add 2 legacy ~1000-char acc cards + 8 concise acc cards
+        for idx in range(8):
+            c = dol.add_card("C", f"policy.concise.{idx}", f"concise repo rule {idx}", self.root)
+            dol.run_promote(c["id"], "acc", self.root)
+        for idx in (1, 2):
+            big = dol.add_card("A", f"arch.long.{idx}", f"band-header-{idx}-" + ("z" * 980), self.root, force_long=True)
+            dol.run_promote(big["id"], "acc", self.root)
+
+        brief_res = dol.build_brief(self.root, max_tokens=1500)
+        self.assertLessEqual(brief_res["estimated_tokens"], 1500)
+        text = brief_res["brief"]
+        self.assertIn("(count=250; see .docops/s.md)", text)
+        self.assertIn("...(see .docops/k.jsonl#A001)", text)
+        self.assertIn("policy.concise.0", text)
+        self.assertIn("policy.concise.7", text)
+
+    def test_handoff_auto_archives_unmanaged_preimage_and_supports_note(self) -> None:
+        self.init("hf-archive")
+        hf_path = self.root / ".docops" / "handoff.md"
+        manual_note = "# Custom Milestone Handoff\n\nDetailed DSP timing closure context before stage switch.\n"
+        hf_path.write_text(manual_note, encoding="utf-8")
+
+        rc = dol.main(["-C", str(self.root), "hf", "upd", "--note", "stage s02 handoff"])
+        self.assertEqual(rc, 0)
+        arc_files = list((self.root / ".docops" / "archive" / "handoffs").glob("handoff.*.md"))
+        self.assertEqual(len(arc_files), 1)
+        self.assertEqual(arc_files[0].read_text(encoding="utf-8"), manual_note)
+        updated_hf = hf_path.read_text(encoding="utf-8")
+        self.assertIn("<!-- docops-managed-handoff:v1 -->", updated_hf)
+        self.assertIn("note: stage s02 handoff", updated_hf)
+
+        # Updating an already-managed handoff without --archive does not create extra snapshots
+        self.assertEqual(dol.main(["-C", str(self.root), "hf", "upd"]), 0)
+        self.assertEqual(len(list((self.root / ".docops" / "archive" / "handoffs").glob("handoff.*.md"))), 1)
+
+    def test_learn_and_r007_ignore_generic_tool_signatures_and_r009_catches_partial_docops(self) -> None:
+        self.init("learn-filter")
+        epath = self.root / ".docops" / "ev.jsonl"
+        for noisy in ("Bash:wc", "Bash:while", "Bash:python", "apply_patch"):
+            for i in range(5):
+                dol.append_jsonl(epath, {"id": f"ev9{hash(noisy) % 10000:04d}{i}", "ts": dol.now_iso(), "ty": "cmd", "cmd": noisy})
+        # Fix duplicate/custom IDs via proper append_tool_trace too
+        for _ in range(5):
+            dol.append_tool_trace(self.root, cmd="Bash:wc", summary="PostToolUse")
+
+        epath.write_text("", encoding="utf-8")
+        dol.append_event("init", self.root, tp="learn-filter")
+        for noisy in ("Bash:wc", "Bash:while", "apply_patch"):
+            for _ in range(4):
+                dol.append_event("cmd", self.root, cmd=noisy)
+
+        self.assertNotIn("R007", dol.run_lint(self.root)["rule"])
+        self.assertEqual(dol.run_learn(self.root)["made"], [])
+
+        # Multi-token reproducible va.cmd DOES trigger R007 and learn
+        for _ in range(3):
+            dol.append_event("va", self.root, st="s01", result="pass", cmd="pytest -q tests/test_parser.py")
+        self.assertIn("R007", dol.run_lint(self.root)["rule"])
+        learned = dol.run_learn(self.root)
+        self.assertEqual(len(learned["made"]), 1)
+        self.assertTrue(learned["made"][0].startswith("S"))
+
+        # Partial .docops directory (only s.md) is caught by R009
+        partial = self.root / "partial_snapshot"
+        (partial / ".docops").mkdir(parents=True)
+        (partial / ".docops" / "s.md").write_text("# s\n\ntp: snap\nrm: v01\nst: s01\nstat: active\nhealth: green\nupdated: 2026-10-01T00:00:00Z\n", encoding="utf-8")
+        partial_lint = dol.run_lint(partial)
+        self.assertFalse(partial_lint["ok"])
+        self.assertIn("R009", partial_lint["rule"])
+
 
 if __name__ == "__main__":
     unittest.main()

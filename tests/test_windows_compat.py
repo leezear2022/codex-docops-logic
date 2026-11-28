@@ -60,6 +60,39 @@ class WindowsCompatibilityTests(unittest.TestCase):
         state_path = self.workspace / ".docops" / "exchange" / "windows-exchange" / "state.json"
         self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["status"], "requested")
 
+    @unittest.skipIf(os.name == "nt", "POSIX shell launcher smoke test")
+    def test_posix_launcher_and_dash_c_flag(self) -> None:
+        plugin_dir = Path(self.temp.name) / "plugin root with spaces"
+        launcher_dir = plugin_dir / "scripts"
+        templates_dir = plugin_dir / "templates"
+        launcher_dir.mkdir(parents=True)
+        templates_dir.mkdir(parents=True)
+        for filename in ("dol", "dol.py", "versioning.py"):
+            src = DOL if filename == "dol.py" else ROOT / "scripts" / filename
+            shutil.copy2(src, launcher_dir / filename)
+        shutil.copy2(ROOT / "templates" / "AGENTS.md", templates_dir / "AGENTS.md")
+        (launcher_dir / "dol").chmod(0o755)
+
+        init = subprocess.run(
+            [str(launcher_dir / "dol"), "-C", str(self.workspace), "init", "posix-demo"],
+            cwd=self.temp.name,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        status = subprocess.run(
+            [str(launcher_dir / "dol"), "-C", str(self.workspace), "status"],
+            cwd=self.temp.name,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        self.assertIn("tp: posix-demo", status.stdout)
+
     def test_atomic_write_and_lock_semantics(self) -> None:
         target = self.workspace / ".docops" / "s.md"
         dol.write_file_atomic(target, "initial-content\n")

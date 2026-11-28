@@ -270,6 +270,41 @@ class VersioningTests(unittest.TestCase):
         )
         self.assertEqual(nxt["version"], "v11")
 
+    def test_readonly_registry_blocks_mutations_and_silences_r011(self):
+        import dol
+        dol.init_docops("readonly-clone", self.root)
+        self.request()
+        # Backdate v1 by 12 days so R011 would normally fire
+        doc = self.store.load()
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=12)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        doc[versioning.LEDGER]["events"][0]["timestamp"] = old_ts
+        doc[versioning.LEDGER]["requests"]["mmcm-001"]["requested_at"] = old_ts
+        versioning.atomic_write(self.store.path, doc)
+        self.assertIn("R011", dol.run_lint(self.root)["rule"])
+
+        proj = self.root / ".docops" / "projection.yaml"
+        proj.write_text(
+            proj.read_text(encoding="utf-8")
+            + "\nversioning:\n  readonly: true\n  upstream_hint: /home/lee/offline-bundle\n",
+            encoding="utf-8",
+        )
+        ro_store = versioning.VersionStore(self.root)
+        self.assertTrue(ro_store.readonly)
+        self.assertEqual(len(ro_store.stale(days=7.0)), 1)
+        with self.assertRaisesRegex(ValueError, "read-only.*/home/lee/offline-bundle"):
+            ro_store.request(
+                workstream="pll",
+                scope="pll_lock",
+                purpose="should fail on clone",
+                owner="clone-agent",
+                request_id="pll-ro-1",
+            )
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            ro_store.retire("v1", "lead", "should fail", force_active=True)
+
+        # R011 is silenced on frozen readonly clones
+        self.assertNotIn("R011", dol.run_lint(self.root)["rule"])
+
 
 if __name__ == "__main__":
     unittest.main()

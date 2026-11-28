@@ -26,5 +26,5 @@ python "<plugin-root>/scripts/dol.py" lint --soft
 
 Rules:
 - fail.same>=2 suggests L.cand.
-- cmd.same>=3 suggests S.cand.
+- cmd.same>=3 suggests S.cand from reproducible multi-token commands (such as `va --cmd`); bare redacted tool signatures (`Bash:wc`, `apply_patch`, etc.) are ignored.
 - Never auto-promote hard rules.

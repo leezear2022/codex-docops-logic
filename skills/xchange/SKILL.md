@@ -26,7 +26,8 @@ Prefer:
 & "<plugin-root>\scripts\dol.ps1" exchange deliver <task-id> `
   --result-commit <sha> --files a.py,b.py `
   --claims "what changed and why" `
-  --va "python -m unittest discover -s tests=pass"
+  --va "python -m unittest discover -s tests=pass" `
+  --attach artifacts/repro_summary.json
 
 # when an audit report exists
 & "<plugin-root>\scripts\dol.ps1" exchange status <task-id>
@@ -39,8 +40,7 @@ Prefer:
 & "<plugin-root>\scripts\dol.ps1" exchange close <task-id>
 ```
 
-Use the same arguments with `python "<plugin-root>/scripts/dol.py"` on
-Linux/macOS.
+Use the same arguments with `"<plugin-root>/scripts/dol"` (or `python3 "<plugin-root>/scripts/dol.py"`) on Linux/macOS. Pass `--attach <file>` on `deliver` or `audit-submit` to copy supplemental scripts, full reports, or JSON artifacts into `rNNN/attachments/` with SHA-256 verification.
 
 Rules:
 - Deliver only from in_progress, changes_requested, or disputed; each deliver

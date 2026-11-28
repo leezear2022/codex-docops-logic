@@ -25,6 +25,7 @@ SHELL_TOOLS = {
     "shell",
     "write_stdin",
 }
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 
 def read_hook_input() -> dict[str, Any]:
@@ -58,7 +59,10 @@ def plugin_root() -> Path:
 
 
 def load_dol() -> ModuleType:
-    path = plugin_root() / "scripts" / "dol.py"
+    scripts_dir = plugin_root() / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    path = scripts_dir / "dol.py"
     spec = importlib.util.spec_from_file_location("docops_logic_dol", path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {path}")
@@ -68,6 +72,8 @@ def load_dol() -> ModuleType:
 
 
 def emit_json(value: dict[str, Any]) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -82,6 +88,8 @@ def emit_continue() -> None:
 
 def emit_additional_context(context: str) -> None:
     if is_kimi_host():
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(context)
         return
     emit_json({
@@ -95,6 +103,8 @@ def emit_additional_context(context: str) -> None:
 
 def emit_system_message(message: str) -> None:
     if is_kimi_host():
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(message)
         return
     emit_json({"continue": True, "systemMessage": message})
@@ -114,8 +124,19 @@ def _command_words(command: str, tool_name: str) -> list[str]:
 
 def _executable_name(words: list[str]) -> str:
     tokens = [word.strip("\"'") for word in words]
-    while tokens and tokens[0] in {"&", "call"}:
-        tokens.pop(0)
+    while tokens:
+        tok = tokens[0]
+        if tok in {"&", "call"} or ENV_ASSIGN_RE.fullmatch(tok):
+            tokens.pop(0)
+            continue
+        if tok in {"env", "sudo"}:
+            tokens.pop(0)
+            while tokens and tokens[0].startswith("-"):
+                flag = tokens.pop(0)
+                if flag in {"-u", "-g", "-C"} and tokens:
+                    tokens.pop(0)
+            continue
+        break
     if not tokens:
         return "command"
 

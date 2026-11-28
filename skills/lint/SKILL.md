@@ -1,18 +1,21 @@
 ---
 name: docops-lint
-description: Run deterministic DocOps Logic symbolic consistency checks.
+description: Run deterministic DocOps Logic symbolic consistency, drift, version-hygiene, and budget checks.
 ---
 
 # lint
 
-Use before handoff, after changes, or when deciding if a claim has enough evidence.
+Use before handoff, after changes, or when checking evidence, projection sync, ledger integrity, and stale versions.
 
 Read:
 - .docops/s.md
+- .docops/handoff.md
+- .docops/workstreams/*.json
 - .docops/c.yaml
 - .docops/projection.yaml
 - .docops/k.jsonl
 - .docops/ev.jsonl
+- .docops/experiment_versions.json or .docops/versions.json
 
 Write:
 - none
@@ -27,7 +30,12 @@ python "<plugin-root>/scripts/lint.py" --soft
 ```
 
 Rules:
-- Script output is source of truth.
-- LLM may explain results but must not decide compliance freely.
-- R008 reports managed current documents that exceed configured line or token budgets.
-- Preview `compact --dry-run` before applying any rewrite.
+- Script output is source of truth; LLM must not invent compliance.
+- `R001` checks unvalidated `ch` claims independently per workstream (`ws`).
+- `R005` checks `hf` freshness against `s.md` / `handoff.md` timestamps (`> 24h` stale recurrence).
+- `R006` / `R007` evaluate repeated failures and commands in bounded recent windows with exact keys.
+- `R008` checks managed and unmanaged `docs/current/*.md` line/token budgets.
+- `R009` flags JSONL NUL bytes, corrupt rows, or duplicate event IDs (`dol migrate --dry-run`).
+- `R010` flags state/stage/health/next drift across `s.md`, `handoff.md`, and `docs/current/status.md` (`dol hf upd --sync-current`).
+- `R011` warns on stale `active` / `reserved` versions (`dol version stale`).
+- `R012` warns on `cand` card bloat (`> 80%`) or `docs/current/` file-count sprawl (`> max_files`).

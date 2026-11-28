@@ -1,11 +1,11 @@
 ---
 name: docops-prom
-description: Promote or retire candidate DocOps Logic cards without rewriting JSONL history.
+description: Promote candidate cards or retire outdated accepted/candidate cards append-only in .docops/k.jsonl.
 ---
 
 # prom
 
-Use when a candidate knowledge card is explicitly accepted or retired.
+Use when a candidate knowledge card is explicitly accepted or retired, or when an accepted card is superseded and should be retired.
 
 Read:
 - .docops/k.jsonl
@@ -20,10 +20,10 @@ Prefer:
 
 ```bash
 python "<plugin-root>/scripts/dol.py" prom L002
-python "<plugin-root>/scripts/dol.py" prom L002 --to ret
+python "<plugin-root>/scripts/dol.py" prom L002 --to ret --reason "superseded by L019"
 ```
 
 Rules:
-- Only cand can be promoted.
-- Promotion appends a new card row with same id and new st.
-- Do not turn user P cards into hard repo rules.
+- Supports `cand -> acc`, `cand -> ret`, and `acc -> ret` (append-only row with `prom_ts` and optional `reason`).
+- Promotion writes `card_st` (`acc` or `ret`) on `prom` events in `.docops/ev.jsonl` so `st` remains reserved for stage IDs (`sNN`).
+- Do not turn user `P` cards into hard repo rules.

@@ -1,7 +1,7 @@
 {
   "name": "docops-logic",
-  "version": "0.3.0",
-  "description": "Low-token DocOps workflow with budgeted current projections and exact archived history.",
+  "version": "0.4.0",
+  "description": "Low-token DocOps workflow with budgeted current projections, atomic shared version allocation, and exact archived history.",
   "author": {
     "name": "DocOps Logic"
   },
@@ -16,8 +16,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "DocOps Logic",
-    "shortDescription": "Compact workflow state, evidence, and handoffs",
-    "longDescription": "Track compact state, enforce current-document token budgets, preserve exact indexed history, and manage deterministic evidence and handoffs.",
+    "shortDescription": "Compact workflow state, versions, evidence, and handoffs",
+    "longDescription": "Track compact state across parallel workstreams, allocate atomic shared versions, enforce current-document token budgets, preserve exact indexed history, and manage deterministic evidence and handoffs.",
     "developerName": "DocOps Logic",
     "websiteURL": "https://github.com/leezear2022/codex-docops-logic"
   },

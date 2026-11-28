@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Record a safe, compact signature after supported Codex tool calls."""
+"""Opt-in bounded tool signature trace after supported tool calls.
+
+By default (`telemetry.tool_trace: false`), PostToolUse is a fast zero-write no-op
+and never appends `cmd` noise into semantic `.docops/ev.jsonl`.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +16,9 @@ def main() -> int:
     if not has_docops(root):
         return 0
     dol = load_dol()
-    dol.append_event(
-        "cmd",
+    if not dol.projection_bool(root, "telemetry.tool_trace", False):
+        return 0
+    dol.append_tool_trace(
         root,
         cmd=command_signature(data),
         summary="PostToolUse",

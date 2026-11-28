@@ -26,6 +26,13 @@ class HookTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def enable_tool_trace(self, max_lines: int = 2000) -> None:
+        projection = self.workspace / ".docops" / "projection.yaml"
+        text = projection.read_text(encoding="utf-8")
+        text = text.replace("tool_trace: false", "tool_trace: true")
+        text = text.replace("tool_trace_max_lines: 2000", f"tool_trace_max_lines: {max_lines}")
+        projection.write_text(text, encoding="utf-8")
+
     def run_hook(
         self,
         name: str,
@@ -37,6 +44,7 @@ class HookTests(unittest.TestCase):
             [sys.executable, str(ROOT / "hooks" / name)],
             input=json.dumps(payload),
             text=True,
+            encoding="utf-8",
             capture_output=True,
             env=env or self.env,
             check=False,
@@ -64,7 +72,11 @@ class HookTests(unittest.TestCase):
         context = output["hookSpecificOutput"]["additionalContext"]
         self.assertIn("DOCOPS STATE", context)
         self.assertIn("tp=hook-demo", context)
-        self.assertIn("DOCOPS KB TAIL", context)
+        self.assertIn("DOCOPS KB (ACC)", context)
+        self.assertIn("DOCOPS KB SUMMARY", context)
+        # Default cand cards (L001, D001) are omitted from SessionStart
+        self.assertNotIn('"id":"L001"', context)
+        self.assertIn("cand_omitted=2", context)
 
         docops = self.workspace / ".docops"
         legacy = "\n".join([
@@ -74,21 +86,92 @@ class HookTests(unittest.TestCase):
         ])
         self.assertLess(dol.estimated_tokens(context), dol.estimated_tokens(legacy))
 
-    def test_post_tool_use_records_redacted_signature(self) -> None:
-        before = len(dol.read_jsonl(self.workspace / ".docops" / "ev.jsonl"))
-        result = self.run_hook("post_tool_use.py", {
+    def test_session_start_enforces_token_budget_and_omits_cand(self) -> None:
+        # Populate 120 blocking rules + 200 long cand cards + 10 acc cards
+        rules_lines = ["v: 1", "", "rule:"]
+        for idx in range(1, 121):
+            rules_lines.extend([
+                f"  - id: R{idx:03d}",
+                f"    if: synthetic.condition.gate_{idx:03d}",
+                f"    req: deterministic_verification_gate_{idx:03d}",
+                "    sev: b",
+                "",
+            ])
+        (self.workspace / ".docops" / "c.yaml").write_text("\n".join(rules_lines), encoding="utf-8")
+
+        for idx in range(200):
+            dol.add_card(
+                "L",
+                f"cand.noisy.{idx}",
+                f"cand-payload-{idx}-" + ("x" * 1180),
+                self.workspace,
+                st="cand",
+                force_long=True,
+            )
+        for idx in range(10):
+            card = dol.add_card(
+                "C",
+                f"acc.clean.{idx}",
+                f"accepted concise rule {idx}",
+                self.workspace,
+                st="cand",
+            )
+            dol.run_promote(card["id"], "acc", self.workspace)
+
+        result = self.run_hook("session_start.py", {"cwd": str(self.workspace), "hook_event_name": "SessionStart"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(dol.estimated_tokens(context), 1500)
+        self.assertNotIn("cand-payload-", context)
+        self.assertIn("cand_omitted=202", context)
+        self.assertIn("rules_shown=", context)
+
+    def test_post_tool_use_default_noop_and_optin_trace_rotation(self) -> None:
+        ev_file = self.workspace / ".docops" / "ev.jsonl"
+        trace_file = self.workspace / ".docops" / "tool_trace.jsonl"
+        before_ev = len(dol.read_jsonl(ev_file))
+
+        # 1. Default telemetry.tool_trace=false -> strict no-op (zero writes to ev.jsonl or tool_trace.jsonl)
+        noop_res = self.run_hook("post_tool_use.py", {
             "cwd": str(self.workspace),
             "hook_event_name": "PostToolUse",
             "tool_name": "Bash",
             "tool_input": {"command": "python3 secret-script.py --token super-secret"},
         })
-        self.assertEqual(result.returncode, 0, result.stderr)
-        events = dol.read_jsonl(self.workspace / ".docops" / "ev.jsonl")
-        self.assertEqual(len(events), before + 1)
-        self.assertEqual(events[-1]["cmd"], "Bash:python3")
-        self.assertNotIn("super-secret", json.dumps(events[-1]))
+        self.assertEqual(noop_res.returncode, 0, noop_res.stderr)
+        self.assertEqual(len(dol.read_jsonl(ev_file)), before_ev)
+        self.assertFalse(trace_file.exists())
+
+        # 2. Opt-in telemetry.tool_trace=true with max_lines=10 -> writes redacted signature & env-prefix stripped exe to tool_trace.jsonl
+        self.enable_tool_trace(max_lines=10)
+        env_res = self.run_hook("post_tool_use.py", {
+            "cwd": str(self.workspace),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "PYTHONNOUSERSITE=1 env FOO=bar python3 secret-script.py --token super-secret"},
+        })
+        self.assertEqual(env_res.returncode, 0, env_res.stderr)
+        self.assertEqual(len(dol.read_jsonl(ev_file)), before_ev)
+        traces = dol.read_jsonl(trace_file)
+        self.assertEqual(len(traces), 1)
+        self.assertEqual(traces[-1]["cmd"], "Bash:python3")
+        self.assertNotIn("super-secret", json.dumps(traces[-1]))
+
+        # 3. Ring rotation caps tool_trace.jsonl <= max_lines
+        for i in range(24):
+            self.run_hook("post_tool_use.py", {
+                "cwd": str(self.workspace),
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": f"pytest -k test_{i}"},
+            })
+        rotated = dol.read_jsonl(trace_file)
+        self.assertLessEqual(len(rotated), 10)
+        self.assertGreaterEqual(len(rotated), 5)
+        self.assertEqual(len(dol.read_jsonl(ev_file)), before_ev)
 
     def test_post_tool_use_recognizes_windows_shell_tools(self) -> None:
+        self.enable_tool_trace(max_lines=100)
         cases = [
             (
                 "PowerShell",
@@ -115,7 +198,7 @@ class HookTests(unittest.TestCase):
                     "tool_input": {"command": command},
                 })
                 self.assertEqual(result.returncode, 0, result.stderr)
-                event = dol.read_jsonl(self.workspace / ".docops" / "ev.jsonl")[-1]
+                event = dol.read_jsonl(self.workspace / ".docops" / "tool_trace.jsonl")[-1]
                 self.assertEqual(event["cmd"], expected)
                 self.assertNotIn("secret", json.dumps(event))
 

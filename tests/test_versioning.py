@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -165,6 +166,109 @@ class VersioningTests(unittest.TestCase):
         self.assertIsNone(result["requested_at"])
         self.assertEqual(result["latest_note"]["owner"], "集成对话")
         self.assertEqual(self.store.load()["next_version"], 2)
+
+    def test_version_stale_retire_and_configurable_adapter(self):
+        # Configure custom registry + adapter + receipt_dir via .docops/projection.yaml (zero hardcoded repo paths)
+        docops = self.root / ".docops"
+        docops.mkdir(parents=True, exist_ok=True)
+        adapter_file = self.root / "tools" / "custom_ver_adapter.py"
+        adapter_file.parent.mkdir(parents=True, exist_ok=True)
+        adapter_file.write_text(
+            "RECEIPT_DIR = 'docs/custom_receipts'\n"
+            "def validate_registry(doc, repo_root=None):\n"
+            "    return [] if doc.get('schema_version') == 'custom_v1' else ['bad schema']\n"
+            "def band_next_version(doc, workstream):\n"
+            "    return int(doc['next_version'])\n"
+            "def reserve_version(doc, *, version, scope, kind, receipt, workstream):\n"
+            "    doc['reservations'].append({'version': version, 'scope': scope, 'kind': kind, "
+            "'receipt': receipt, 'workstream': workstream, 'status': 'reserved', 'artifact_bindings': []})\n"
+            "    doc['next_version'] = int(version[1:]) + 1\n"
+            "def activate_version(doc, version):\n"
+            "    for r in doc['reservations']:\n"
+            "        if r['version'] == version: r['status'] = 'active'\n"
+            "def complete_version(doc, *, version, repo_root):\n"
+            "    for r in doc['reservations']:\n"
+            "        if r['version'] == version: r['status'] = 'complete'\n",
+            encoding="utf-8",
+        )
+        reg_file = docops / "custom_registry.json"
+        reg_file.write_text(
+            json.dumps({"schema_version": "custom_v1", "next_version": 10, "reservations": []}),
+            encoding="utf-8",
+        )
+        (docops / "projection.yaml").write_text(
+            "v: 1\nversioning:\n"
+            "  registry: .docops/custom_registry.json\n"
+            "  adapter: tools/custom_ver_adapter.py\n"
+            "  receipt_dir: docs/custom_receipts\n"
+            "  stale_days: 5\n",
+            encoding="utf-8",
+        )
+
+        custom_store = versioning.VersionStore(self.root)
+        res = custom_store.request(
+            workstream="dsp",
+            scope="vec_unroll",
+            purpose="test configurable adapter",
+            owner="dsp-agent",
+            request_id="dsp-001",
+        )
+        self.assertEqual(res["version"], "v10")
+        self.assertEqual(res["receipt"], "docs/custom_receipts/v10_vec_unroll.md")
+
+        # Activate, bind artifact, and backdate by 8 days
+        custom_store.change("v10", "start", "dsp-agent")
+        doc = custom_store.load()
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        doc["reservations"][0]["artifact_bindings"] = ["artifacts/v10_trace.bin"]
+        for ev in doc[versioning.LEDGER]["events"]:
+            ev["timestamp"] = old_ts
+        versioning.atomic_write(reg_file, doc)
+
+        # CLI stale inspection is read-only and detects v10
+        stale_cli = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/dol.py"), "version", "stale", "--days", "5"],
+            cwd=self.root,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(stale_cli.returncode, 0, stale_cli.stdout + stale_cli.stderr)
+        stale_out = json.loads(stale_cli.stdout)
+        self.assertEqual(stale_out["count"], 1)
+        self.assertEqual(stale_out["result"][0]["version"], "v10")
+
+        # Retiring active version without --force-active fails; with --force-active succeeds and preserves bindings
+        with self.assertRaisesRegex(ValueError, "--force-active"):
+            custom_store.retire("v10", "lead-agent", "abandoned branch", force_active=False)
+
+        retire_cli = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "scripts/dol.py"), "version", "retire", "v10",
+                "--owner", "lead-agent", "--reason", "superseded by v11", "--force-active",
+            ],
+            cwd=self.root,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(retire_cli.returncode, 0, retire_cli.stdout + retire_cli.stderr)
+        retired_doc = custom_store.load()
+        self.assertEqual(retired_doc["reservations"][0]["status"], "retired")
+        self.assertEqual(retired_doc["reservations"][0]["artifact_bindings"], ["artifacts/v10_trace.bin"])
+        self.assertEqual(retired_doc[versioning.LEDGER]["events"][-1]["action"], "retire")
+
+        # Workstream is now unblocked to allocate v11
+        nxt = custom_store.request(
+            workstream="dsp",
+            scope="vec_unroll_v2",
+            purpose="next iteration",
+            owner="dsp-agent",
+            request_id="dsp-002",
+        )
+        self.assertEqual(nxt["version"], "v11")
 
 
 if __name__ == "__main__":

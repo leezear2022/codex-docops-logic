@@ -4,10 +4,11 @@
   "type": "object",
   "required": ["id", "ts", "ty"],
   "properties": {
-    "id": {"type": "string", "pattern": "^ev[0-9]{6}$"},
+    "id": {"type": "string", "pattern": "^ev[0-9]{6,}$"},
     "ts": {"type": "string"},
-    "ty": {"enum": ["init", "tp", "rm", "st", "pr", "ss", "ch", "va", "rk", "dc", "hf", "ls", "kb", "learn", "prom", "cmd", "doc", "compact"]},
+    "ty": {"enum": ["init", "tp", "rm", "st", "pr", "ss", "ch", "va", "rk", "dc", "hf", "ls", "kb", "learn", "prom", "cmd", "doc", "compact", "note"]},
     "st": {"type": "string"},
+    "card_st": {"enum": ["acc", "ret"]},
     "rm": {"type": "string"},
     "pr": {"type": "integer"},
     "slug": {"type": "string"},
@@ -15,7 +16,16 @@
     "action": {"type": "string"},
     "hist": {"type": "boolean"},
     "cmd": {"type": "string"},
-    "card": {"type": "string"}
+    "card": {"type": "string"},
+    "ws": {"type": "string"},
+    "ver": {"type": "string"},
+    "owner": {"type": "string"},
+    "summary": {"type": "string"},
+    "note": {"type": "string"},
+    "evidence": {"type": "string"},
+    "ref": {"type": "string"},
+    "legacy_id": {"type": "string"},
+    "count": {"type": "integer"}
   },
   "additionalProperties": true
 }

@@ -6,12 +6,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DOL = ROOT / "scripts" / "dol.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import dol  # noqa: E402
 
 
 class WindowsCompatibilityTests(unittest.TestCase):
@@ -28,6 +32,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
             [sys.executable, str(DOL), *args],
             cwd=self.workspace,
             text=True,
+            encoding="utf-8",
             capture_output=True,
             check=False,
         )
@@ -55,6 +60,42 @@ class WindowsCompatibilityTests(unittest.TestCase):
         state_path = self.workspace / ".docops" / "exchange" / "windows-exchange" / "state.json"
         self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["status"], "requested")
 
+    def test_atomic_write_and_lock_semantics(self) -> None:
+        target = self.workspace / ".docops" / "s.md"
+        dol.write_file_atomic(target, "initial-content\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "initial-content\n")
+        dol.write_file_atomic(target, "replaced-content\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "replaced-content\n")
+
+        with patch.object(dol.os, "replace", side_effect=OSError("simulated replace error")):
+            with self.assertRaises(OSError):
+                dol.write_file_atomic(target, "partial\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "replaced-content\n")
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
+
+        lock_file = self.workspace / ".docops" / ".state.lock"
+        # Re-entrant within the same thread, exclusive across contender threads without stealing
+        with dol.docops_lock(lock_file, timeout=1.0):
+            with dol.docops_lock(lock_file, timeout=0.05):
+                self.assertTrue(lock_file.exists())
+
+            errors: list[Exception] = []
+
+            def contender() -> None:
+                try:
+                    with dol.docops_lock(lock_file, timeout=0.02):
+                        pass
+                except Exception as exc:
+                    errors.append(exc)
+
+            t = threading.Thread(target=contender)
+            t.start()
+            t.join()
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], RuntimeError)
+            self.assertTrue(lock_file.exists())
+        self.assertFalse(lock_file.exists())
+
     @unittest.skipUnless(os.name == "nt", "Windows launcher smoke tests")
     def test_cmd_launcher_works(self) -> None:
         launcher_dir = Path(self.temp.name) / "plugin root with spaces" / "scripts"
@@ -66,6 +107,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
             ["cmd.exe", "/d", "/c", str(launcher_dir / "dol.cmd"), "--help"],
             cwd=self.workspace,
             text=True,
+            encoding="utf-8",
             capture_output=True,
             env={**os.environ, "DOCOPS_PYTHON": sys.executable},
             check=False,
@@ -92,6 +134,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
             ],
             cwd=self.workspace,
             text=True,
+            encoding="utf-8",
             capture_output=True,
             env={**os.environ, "DOCOPS_PYTHON": sys.executable},
             check=False,
@@ -128,6 +171,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
                     command,
                     cwd=self.workspace,
                     text=True,
+                    encoding="utf-8",
                     capture_output=True,
                     env=env,
                     check=False,

@@ -1,7 +1,7 @@
 {
   "name": "docops-logic",
-  "version": "0.3.0+codex.20260907070449",
-  "description": "Low-token DocOps workflow with budgeted current projections, exact history archives, and deterministic constraints.",
+  "version": "0.4.0+codex.20261128075000",
+  "description": "Low-token DocOps workflow with budgeted current projections, atomic shared version allocation, parallel workstream state, and deterministic constraints.",
   "author": {
     "name": "DocOps Logic"
   },
@@ -19,7 +19,7 @@
   "interface": {
     "displayName": "DocOps Logic",
     "shortDescription": "Low-token DocOps workflows with symbolic constraints",
-    "longDescription": "DocOps Logic keeps long engineering work token-light with compact startup context, enforced current-document budgets, byte-exact archived history, deterministic validation, and symbolic knowledge cards.",
+    "longDescription": "DocOps Logic keeps long engineering work token-light with token-budgeted startup context, parallel workstream state, atomic version allocation, byte-exact archived history, deterministic validation, and curated knowledge cards.",
     "developerName": "DocOps Logic",
     "category": "Coding",
     "capabilities": [
@@ -32,7 +32,7 @@
     "termsOfServiceURL": "https://github.com/leezear2022/codex-docops-logic/blob/main/LICENSE",
     "defaultPrompt": [
       "Initialize DocOps Logic for this project",
-      "Show DocOps status and lint reminders",
+      "Show DocOps brief, active versions, and lint reminders",
       "Preview and compact oversized current documents"
     ],
     "brandColor": "#2563EB",

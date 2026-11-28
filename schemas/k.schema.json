@@ -4,7 +4,7 @@
   "type": "object",
   "required": ["id", "ty", "k", "st"],
   "properties": {
-    "id": {"type": "string", "pattern": "^[RCLXDESPAQ][0-9][0-9][0-9]$"},
+    "id": {"type": "string", "pattern": "^[RCLXDESPAQ][0-9]{3,}$"},
     "ty": {"enum": ["R", "C", "L", "X", "D", "E", "S", "P", "A", "Q"]},
     "k": {"type": "string"},
     "sc": {"type": "string"},
@@ -16,7 +16,12 @@
     "cost": {"type": "string"},
     "sev": {"enum": ["b", "w", "s", "i"]},
     "conf": {"type": "number"},
-    "st": {"enum": ["cand", "acc", "ret", "blk", "pass", "fail", "mix", "def"]}
+    "st": {"enum": ["cand", "acc", "ret", "blk", "pass", "fail", "mix", "def"]},
+    "ws": {"type": "string"},
+    "src": {"type": "string"},
+    "ts": {"type": "string"},
+    "prom_ts": {"type": "string"},
+    "reason": {"type": "string"}
   },
   "additionalProperties": true
 }

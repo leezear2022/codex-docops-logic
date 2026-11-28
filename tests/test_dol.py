@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import dol  # noqa: E402
+import versioning  # noqa: E402
 
 
 @contextmanager
@@ -83,6 +88,273 @@ class DocOpsTests(unittest.TestCase):
         self.assertTrue(promoted["ok"])
         self.assertEqual(after, before + 1)
         self.assertEqual(dol.latest_cards(self.root)[card_id]["st"], "acc")
+        self.assertTrue(dol.validate_workspace(self.root)["ok"])
+
+    def test_promote_event_passes_validate_and_supports_acc_to_ret(self) -> None:
+        self.init()
+        # Seed L999 to verify 4-digit card ID scaling (L1000) and lifecycle transitions
+        dol.append_jsonl(
+            self.root / ".docops" / "k.jsonl",
+            {"id": "L999", "ty": "L", "k": "seed.999", "sc": "repo", "v": "seed", "st": "acc"},
+        )
+        card = dol.add_card("L", "scale.four.digits", "verify L1000 card id and lifecycle", self.root)
+        self.assertEqual(card["id"], "L1000")
+
+        acc_res = dol.run_promote("L1000", "acc", self.root)
+        self.assertTrue(acc_res["ok"])
+        ev_acc = dol.read_jsonl(self.root / ".docops" / "ev.jsonl")[-1]
+        self.assertEqual(ev_acc["ty"], "prom")
+        self.assertEqual(ev_acc["card_st"], "acc")
+        self.assertNotIn("st", ev_acc)
+        self.assertTrue(dol.validate_workspace(self.root)["ok"], dol.validate_workspace(self.root)["errors"])
+
+        ret_res = dol.run_promote("L1000", "ret", self.root, reason="superseded by L1001")
+        self.assertTrue(ret_res["ok"])
+        latest = dol.latest_cards(self.root)["L1000"]
+        self.assertEqual(latest["st"], "ret")
+        self.assertEqual(latest["reason"], "superseded by L1001")
+        self.assertTrue(dol.validate_workspace(self.root)["ok"], dol.validate_workspace(self.root)["errors"])
+
+    def test_kb_length_cap_dedup_and_prune(self) -> None:
+        self.init()
+        with self.assertRaisesRegex(ValueError, "exceeds 280 chars"):
+            dol.add_card("L", "too.long", "x" * 300, self.root)
+
+        long_ok = dol.add_card("L", "forced.long", "y" * 300, self.root, force_long=True)
+        self.assertEqual(long_ok["st"], "cand")
+
+        c1 = dol.add_card("C", "dedup.rule", "always check receipt hash", self.root, ws="mmcm")
+        rows_after_first = len(dol.read_jsonl(self.root / ".docops" / "k.jsonl"))
+        c2 = dol.add_card("C", "dedup.rule", "always check receipt hash", self.root, ws="mmcm")
+        self.assertTrue(c2.get("_dedup"))
+        self.assertEqual(c1["id"], c2["id"])
+        self.assertEqual(len(dol.read_jsonl(self.root / ".docops" / "k.jsonl")), rows_after_first)
+
+        listed = dol.list_cards(self.root, st="cand", ws="mmcm")
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(listed["cards"][0]["id"], c1["id"])
+
+        # Backdate one cand card by 20 days and verify prune dry-run + apply
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=20)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        dol.append_jsonl(
+            self.root / ".docops" / "k.jsonl",
+            {"id": "L050", "ty": "L", "k": "old.cand", "sc": "repo", "v": "stale hypothesis", "st": "cand", "ts": old_ts},
+        )
+        dry = dol.prune_cards(self.root, older_than_days=14.0, apply=False)
+        self.assertEqual(dry["mode"], "dry-run")
+        self.assertIn("L050", dry["cards"])
+        self.assertEqual(dol.latest_cards(self.root)["L050"]["st"], "cand")
+
+        applied = dol.prune_cards(self.root, older_than_days=14.0, apply=True, reason="biweekly cleanup")
+        self.assertEqual(applied["mode"], "apply")
+        self.assertIn("L050", applied["cards"])
+        self.assertEqual(dol.latest_cards(self.root)["L050"]["st"], "ret")
+        self.assertEqual(dol.latest_cards(self.root)[c1["id"]]["st"], "cand")
+        self.assertTrue(dol.validate_workspace(self.root)["ok"])
+
+    def test_concurrent_append_event_and_state_integrity(self) -> None:
+        self.init("concurrency-test")
+        worker_code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+            "import dol; "
+            "root = Path(sys.argv[1]); wid = int(sys.argv[2]);\n"
+            "for i in range(20):\n"
+            "    ev = dol.append_event('ch' if i % 2 == 0 else 'va', root, "
+            "st='s01', ws=f'ws_{wid}', slug=f'w{wid}_{i}' if i % 2 == 0 else None, "
+            "result='pass' if i % 2 == 1 else None)\n"
+            "    dol.update_workstream(f'ws_{wid}', root, last_va=ev['id'])\n"
+            "    if i % 5 == 0:\n"
+            "        dol.update_state(root, next=f'worker-{wid}-step-{i}')\n"
+        )
+
+        def run_worker(wid: int) -> None:
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", worker_code, str(self.root), str(wid)],
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            list(pool.map(run_worker, range(16)))
+
+        epath = self.root / ".docops" / "ev.jsonl"
+        raw = epath.read_bytes()
+        self.assertNotIn(b"\x00", raw)
+        rows = dol.read_jsonl(epath)
+        # 1 init + 16 * 20 = 321 unique events
+        self.assertEqual(len(rows), 321)
+        ids = [r["id"] for r in rows]
+        self.assertEqual(len(set(ids)), 321)
+        val = dol.validate_workspace(self.root)
+        self.assertTrue(val["ok"], val["errors"])
+        self.assertTrue(dol.run_lint(self.root)["ok"])
+
+    def test_append_event_is_o1_on_large_log(self) -> None:
+        self.init("perf-o1")
+        epath = self.root / ".docops" / "ev.jsonl"
+        with epath.open("wb") as fh:
+            for idx in range(1, 70001):
+                fh.write(
+                    f'{{"id":"ev{idx:06d}","ts":"2026-07-18T00:00:00Z","ty":"note","note":"seed-{idx}"}}\n'.encode("utf-8")
+                )
+        (self.root / ".docops" / ".ev_seq").write_text("70000\n", encoding="utf-8")
+        # Warm import/filesystem metadata once, then time single append
+        t0 = time.perf_counter()
+        ev = dol.append_event("note", self.root, note="tail-probe")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(ev["id"], "ev070001")
+        self.assertLess(elapsed_ms, 50.0, f"expected O(1) append < 50ms, took {elapsed_ms:.2f}ms")
+
+    def test_health_lock_and_workstream_isolation(self) -> None:
+        self.init("multi-ws")
+        with working_directory(self.root):
+            parser = dol.build_parser()
+            # Lock global health red
+            rc = dol.cmd_state_set(parser.parse_args(["state", "set", "--lock-health", "red:chip timing unclosed"]))
+            self.assertEqual(rc, 0)
+            self.assertEqual(dol.read_state(self.root)["health"], "red")
+
+            # Change on ws_alpha requires validation on ws_alpha; ws_beta pass neither clears ws_alpha R001 nor unlocks global red
+            dol.cmd_ch_add(parser.parse_args(["ch", "add", "--stage", "s02", "--slug", "alpha-edit", "--ws", "ws_alpha", "--ver", "v10"]))
+            dol.cmd_va_add(parser.parse_args(["va", "add", "--stage", "s02", "--result", "pass", "--ws", "ws_beta", "--ver", "v11"]))
+
+            lint_mid = dol.run_lint(self.root)
+            self.assertFalse(lint_mid["ok"])
+            self.assertIn("R001", lint_mid["rule"])
+            self.assertIn("ws_alpha", lint_mid["why"])
+            self.assertEqual(dol.read_state(self.root)["health"], "red")
+            self.assertEqual(dol.read_workstream("ws_beta", self.root)["health"], "green")
+
+            # Validating ws_alpha clears R001 while global s.md health stays locked red
+            dol.cmd_va_add(parser.parse_args(["va", "add", "--stage", "s02", "--result", "pass", "--ws", "ws_alpha", "--ver", "v10"]))
+            self.assertTrue(dol.run_lint(self.root)["ok"])
+            self.assertEqual(dol.read_workstream("ws_alpha", self.root)["health"], "green")
+            self.assertEqual(dol.read_state(self.root)["health"], "red")
+
+            # Unlocking allows global health update
+            dol.cmd_state_set(parser.parse_args(["state", "set", "--unlock-health", "--health", "green"]))
+            self.assertEqual(dol.read_state(self.root)["health"], "green")
+            self.assertEqual(dol.read_state(self.root).get("health_lock", ""), "")
+
+    def test_lint_rules_r005_and_r009_to_r012(self) -> None:
+        self.init("lint-v2")
+        d = self.root / ".docops"
+
+        # 1. R005 & R010: handoff older than 24h & health mismatch vs s.md
+        old_hf_ts = (datetime.now(timezone.utc) - timedelta(days=3)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        (d / "handoff.md").write_text(
+            f"# handoff\n\ntp: lint-v2\nrm: v01\nst: s01\nhealth: green\nnext: old\nblk: none\nupdated: {old_hf_ts}\n",
+            encoding="utf-8",
+        )
+        dol.append_jsonl(d / "ev.jsonl", {"id": "ev000002", "ts": old_hf_ts, "ty": "hf", "path": ".docops/handoff.md"})
+        dol.update_state(self.root, health="red", blk="timing fail")
+
+        # 2. R011: stale active version (> 7 days old)
+        stale_ver_ts = (datetime.now(timezone.utc) - timedelta(days=10)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        store = versioning.VersionStore(self.root)
+        store.request(workstream="mmcm", scope="stale_div", purpose="stale test", owner="t1", request_id="req-stale-1")
+        vdoc = store.load()
+        vdoc[versioning.LEDGER]["events"][0]["timestamp"] = stale_ver_ts
+        vdoc[versioning.LEDGER]["requests"]["req-stale-1"]["requested_at"] = stale_ver_ts
+        versioning.atomic_write(store.path, vdoc)
+
+        # 3. R012: > 8 markdown files in docs/current/ + > 50 cand cards (> 80%)
+        cur_dir = self.root / "docs" / "current"
+        cur_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(10):
+            (cur_dir / f"doc_{idx:02d}.md").write_text(f"# doc {idx}\nshort\n", encoding="utf-8")
+        for idx in range(55):
+            dol.append_jsonl(
+                d / "k.jsonl",
+                {"id": f"L{idx + 100:03d}", "ty": "L", "k": f"cand.bulk.{idx}", "sc": "repo", "v": "cand", "st": "cand"},
+            )
+
+        # 4. R009: duplicate event ID in ev.jsonl
+        dol.append_jsonl(d / "ev.jsonl", {"id": "ev000002", "ts": dol.now_iso(), "ty": "note", "note": "dup id"})
+
+        lint = dol.run_lint(self.root)
+        self.assertFalse(lint["ok"])
+        for expected_rule in ("R005", "R009", "R010", "R011", "R012"):
+            self.assertIn(expected_rule, lint["rule"], f"missing {expected_rule} in {lint}")
+
+        # Refreshing handoff with --sync-current resolves R005 and R010
+        with working_directory(self.root):
+            rc = dol.cmd_hf_upd(dol.build_parser().parse_args(["hf", "upd", "--sync-current"]))
+            self.assertEqual(rc, 0)
+        lint_after_hf = dol.run_lint(self.root)
+        self.assertNotIn("R005", lint_after_hf["rule"])
+        self.assertNotIn("R010", lint_after_hf["rule"])
+        self.assertTrue((cur_dir / "status.md").is_file())
+
+    def test_record_brief_and_migrate_roundtrip(self) -> None:
+        self.init("migrate-demo")
+        with working_directory(self.root):
+            parser = dol.build_parser()
+            rc = dol.cmd_record(
+                parser.parse_args([
+                    "record",
+                    "--stage", "s02",
+                    "--slug", "atomic-fix",
+                    "--result", "pass",
+                    "--ws", "core",
+                    "--ver", "v3",
+                    "--cmd", "pytest -q",
+                    "--evidence", "docs/experiments/v3_core.md",
+                ])
+            )
+            self.assertEqual(rc, 0)
+
+        brief_res = dol.build_brief(self.root, workstream="core", max_tokens=900)
+        self.assertTrue(brief_res["ok"])
+        self.assertLessEqual(brief_res["estimated_tokens"], 900)
+        self.assertIn("WS_FOCUS", brief_res["brief"])
+        self.assertIn("DOCOPS READ ON DEMAND", brief_res["brief"])
+
+        # Inject historical anomalies into ev.jsonl: NUL byte, 30 cmd noise events, duplicate ID, prom with st="acc", note event
+        epath = self.root / ".docops" / "ev.jsonl"
+        with epath.open("ab") as fh:
+            fh.write(b"\x00\x00")
+            for idx in range(30):
+                fh.write(f'{{"id":"ev{9000 + idx:06d}","ts":"2026-07-18T00:00:00Z","ty":"cmd","cmd":"Bash:python3"}}\n'.encode("utf-8"))
+            fh.write(b'{"id":"ev000001","ts":"2026-07-18T01:00:00Z","ty":"note","note":"colliding id"}\n')
+            fh.write(b'{"id":"ev009999","ts":"2026-07-18T02:00:00Z","ty":"prom","card":"L001","st":"acc"}\n')
+
+        self.assertFalse(dol.validate_workspace(self.root)["ok"])
+
+        dry = dol.run_migrate(self.root, apply=False)
+        self.assertEqual(dry["mode"], "dry-run")
+        self.assertEqual(dry["cmd_events_to_archive"], 30)
+        self.assertEqual(dry["nul_bytes_found"], 2)
+        self.assertEqual(dry["prom_st_to_fix"], 1)
+        self.assertEqual(dry["duplicate_ids_to_renumber"], 1)
+        # Dry-run leaves ev.jsonl untouched
+        self.assertFalse(dol.validate_workspace(self.root)["ok"])
+
+        applied = dol.run_migrate(self.root, apply=True)
+        self.assertTrue(applied["ok"])
+        self.assertEqual(applied["validate_errors_after"], 0)
+        self.assertEqual(applied["cmd_events_archived"], 30)
+        self.assertTrue(dol.validate_workspace(self.root)["ok"], dol.validate_workspace(self.root)["errors"])
+
+        mig_dir = self.root / applied["backup_dir"]
+        manifest = json.loads((mig_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            dol.sha256_bytes((mig_dir / "ev.jsonl.bak").read_bytes()),
+            manifest["ev_preimage_sha256"],
+        )
+        self.assertEqual(len(dol.read_jsonl(mig_dir / "cmd_events.jsonl")), 30)
+        migrated_events = dol.read_jsonl(epath)
+        self.assertTrue(all(e["ty"] != "cmd" for e in migrated_events))
+        remapped = [e for e in migrated_events if e.get("legacy_id") == "ev000001"]
+        self.assertEqual(len(remapped), 1)
+        prom_rows = [e for e in migrated_events if e.get("ty") == "prom"]
+        self.assertEqual(prom_rows[0]["card_st"], "acc")
+        self.assertNotIn("st", prom_rows[0])
 
     def test_validate_reports_corrupt_and_invalid_rows(self) -> None:
         self.init()

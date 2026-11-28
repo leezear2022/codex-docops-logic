@@ -1,6 +1,6 @@
 ---
 name: docops-version
-description: Allocate shared project experiment versions across concurrent conversations, record purpose and owner, and inspect allocation history. Roadmap versions remain under docops-rm.
+description: Allocate shared project experiment versions across concurrent conversations, audit stale reservations, retire abandoned versions, and inspect allocation history. Roadmap versions remain under docops-rm.
 ---
 
 # Shared experiment versions
@@ -13,6 +13,8 @@ python <plugin-root>/scripts/dol.py version request \
   --purpose "Derive integer divider fields and validate a vendor differential" \
   --owner mmcm-thread --request-id mmcm-integer-divider-001 \
   --acceptance "Predicted data bits match the normal vendor control"
+python <plugin-root>/scripts/dol.py version stale --days 7
+python <plugin-root>/scripts/dol.py version retire v58 --owner lead --reason "superseded by v91" --force-active
 ```
 
 - Do not read a next number and then reserve it yourself. Selection, reservation,
@@ -23,18 +25,19 @@ python <plugin-root>/scripts/dol.py version request \
   mark it complete or invent another workstream merely to get a new number.
 - `show VERSION` and `list --workstream NAME` show status and purpose;
   `history --version VERSION` shows allocation/lifecycle/notes made by this CLI.
+- `stale [--days 7] [--workstream NAME]` inspects `active`/`reserved` versions
+  without mutating or creating a registry.
+- `retire VERSION --owner NAME --reason WHY [--force-active]` cleanly retires
+  abandoned reservations (or abandoned active versions when `--force-active` is
+  supplied), preserving consumed numbers, `artifact_bindings`, and ledger history.
 - `start VERSION --owner NAME`, `note VERSION --owner NAME --message TEXT`, and
   `finish VERSION --owner NAME` record subsequent work. Finish requires the
   project's completion checks and receipt, not just a new number request.
 - `cancel VERSION --owner NAME --message REASON` retires only an unstarted,
   unbound reservation. Its number stays consumed and its request remains logged.
-- Owner is a recorded caller label, not an authentication mechanism.
 
-An existing `.docops/experiment_versions.json` is reused with its repository
-adapter; it is never duplicated into another counter. This includes the
-offline-bundle adapter at `ise14-nph/workspace/ISE/scripts/experiment_version_registry.py`.
-Other projects use `.docops/versions.json`; custom existing registries require
-`--registry` and `--adapter`. Existing allocation-band policies are preserved.
-Historical records are displayed without invented owner/time/purpose. Notes can
-describe them now; lifecycle actions performed outside this CLI have no invented
-journal history. Never delete a lock automatically or reset a counter on error.
+Configure custom registries and adapters in `.docops/projection.yaml` under
+`versioning:` (`registry`, `adapter`, `receipt_dir`, `stale_days`), or via CLI
+`--registry` / `--adapter`. Existing `.docops/experiment_versions.json` setups
+(including `ise14-nph/workspace/ISE/scripts/experiment_version_registry.py`)
+continue to work out of the box without a second counter or migration.
